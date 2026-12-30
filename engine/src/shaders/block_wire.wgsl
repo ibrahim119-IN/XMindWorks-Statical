@@ -1,0 +1,469 @@
+struct Uniforms {
+    viewport_size: vec2<f32>,
+    world_per_pixel: f32,
+    lwdisplay_enable: f32,
+    flat_shade: f32,
+    transparency_enable: f32,
+    linetype_scale: f32,
+    lineweight_scale: f32,
+    view_rot: mat4x4<f32>,
+    eye_high: vec3<f32>,
+    _pad_eh: f32,
+    eye_low: vec3<f32>,
+    draw_order_strength: f32,
+    // Light, environment and background blocks this shader does not read: the
+    // 864 bytes from offset 128 to `inv_lambda` in uniforms.rs (checked there).
+    _light_block: array<vec4<f32>, 54>,
+    // Per-viewport pattern phase (R1-012): 1/λ, and round(frac(1/λ)·2^32).
+    inv_lambda: f32,
+    frac_step: u32,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct WireConst {
+    color: vec4<f32>,
+    pat0: vec4<f32>,
+    pat1: vec4<f32>,
+    half_width: f32,
+    pattern_length: f32,
+    draw_depth: f32,
+    align_end: f32,
+    align_total: f32,
+    world_half_width: f32,
+    is_tapered: f32,
+    _pad2: f32,
+    marker_origin_high: vec4<f32>,
+    marker_origin_low: vec4<f32>,
+    marker_normal_scale: vec4<f32>,
+    // The wire total's whole periods (mod 2^32) and in-period rest (A-type).
+    align_whole: u32,
+    align_rest: f32,
+    _pad_align: vec2<f32>,
+}
+@group(1) @binding(0) var<uniform> wire_const: WireConst;
+
+struct VertexIn {
+    @location(0) pos_a: vec3<f32>,
+    @location(1) pos_b: vec3<f32>,
+    @location(2) pos_a_low: vec3<f32>,
+    @location(3) pos_b_low: vec3<f32>,
+    @location(4) distances: vec2<f32>,
+    @location(5) taper_ratio: vec2<f32>,
+    @location(6) translation: vec3<f32>,
+    @location(7) translation_low: vec3<f32>,
+    @location(8) depth: vec2<f32>,
+    // Piece (R1-012): length, the piece start's in-period offset, and whole periods.
+    @location(9) piece_len: f32,
+    @location(10) phase_r: f32,
+    @location(11) phase_k: u32,
+}
+
+const MODEL_LINEWEIGHT_BOOST: f32 = 2.0;
+const MODEL_LINEWEIGHT_MAX_PX: f32 = 10.0;
+// Must match `MITER_LIMIT` in wire_gpu.rs.
+const MITER_LIMIT: f32 = 8.0;
+// Clip-space w below which a thin-wire endpoint is treated as behind the eye (R1-011).
+const W_NEAR: f32 = 1.0e-6;
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) distance: f32,
+    @location(2) pattern_length: f32,
+    @location(3) pat0: vec4<f32>,
+    @location(4) pat1: vec4<f32>,
+    @location(5) @interpolate(flat) min_elem: f32,
+    @location(6) @interpolate(flat) align_end: f32,
+    @location(7) @interpolate(flat) align_total: f32,
+    @location(8) cap: vec2<f32>,
+    @location(9) @interpolate(flat) cap_ends: vec3<f32>,
+    // Pattern phase (R1-012): see `dash_phase`.
+    @location(10) phase_s: f32,
+    @location(11) @interpolate(flat) phase_base: f32,
+    @location(12) @interpolate(flat) phase_rate: f32,
+    // A-type interior shift (R1-013), in periods of the scaled pattern.
+    @location(13) @interpolate(flat) align_shift: f32,
+    // A-type distance from this piece's start to the wire's far end, so that a
+    // fragment's far-end distance is this minus `phase_s` (see the vertex stage).
+    @location(14) @interpolate(flat) align_end_base: f32,
+}
+
+fn resolve_hw(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
+    if taper_ratio > 0.0 {
+        return max((taper_ratio * world_hw) / u.world_per_pixel, 0.5);
+    }
+    if world_hw > 0.0 {
+        return max(world_hw / u.world_per_pixel, 0.5);
+    }
+    if world_hw < 0.0 { return max(-world_hw, 0.5); }
+    var display_hw = max(px_hw * u.lineweight_scale, 0.5);
+    if u.lineweight_scale < 0.0 {
+        let scale = -u.lineweight_scale;
+        let base_hw = select(
+            min(px_hw * MODEL_LINEWEIGHT_BOOST, MODEL_LINEWEIGHT_MAX_PX * 0.5),
+            0.5,
+            px_hw <= 0.5,
+        );
+        display_hw = max(base_hw * scale, 0.5);
+    }
+    return select(0.5, display_hw, u.lwdisplay_enable > 0.5);
+}
+
+fn marker_relative(
+    position_high: vec3<f32>,
+    position_low: vec3<f32>,
+    translation: vec3<f32>,
+    translation_low: vec3<f32>,
+) -> vec3<f32> {
+    if wire_const.marker_normal_scale.w <= 0.0 {
+        // The eye is removed from the absolute high part before the instance
+        // translation is added, so the translation keeps its own precision (R1-008).
+        return ((position_high - u.eye_high) + translation)
+            + (position_low + translation_low - u.eye_low);
+    }
+    let origin_high = wire_const.marker_origin_high.xyz;
+    let origin_low = wire_const.marker_origin_low.xyz;
+    let origin_relative = ((origin_high - u.eye_high) + translation)
+        + (origin_low + translation_low - u.eye_low);
+    let delta = (position_high - origin_high) + (position_low - origin_low);
+    let normal = normalize(wire_const.marker_normal_scale.xyz);
+    let axial = normal * dot(delta, normal);
+    let planar = delta - axial;
+    let origin_clip = u.view_rot * vec4<f32>(origin_relative, 1.0);
+    let projection_scale = max(length(vec3<f32>(
+        u.view_rot[0].y,
+        u.view_rot[1].y,
+        u.view_rot[2].y,
+    )), 1e-12);
+    let view_height = 2.0 * max(abs(origin_clip.w), 1e-6) / projection_scale;
+    let world_size = wire_const.marker_normal_scale.w * 0.01 * view_height;
+    return origin_relative + axial + planar * world_size;
+}
+
+// `depth.y` marks an erased instance. The slab keeps its slot so draw order is
+// unchanged, and the erased slot is clipped whole instead of being moved.
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32, in: VertexIn) -> VertexOut {
+    if in.depth.y > 0.5 {
+        var hidden: VertexOut;
+        hidden.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        return hidden;
+    }
+    return vs_wire(vertex_index, in);
+}
+
+fn vs_wire(vertex_index: u32, in: VertexIn) -> VertexOut {
+    let corner = vertex_index % 6u;
+    let which_end_arr = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    let side_arr = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
+    let which_end = which_end_arr[corner];
+    let side = side_arr[corner];
+
+    let rel_a = marker_relative(in.pos_a, in.pos_a_low, in.translation, in.translation_low);
+    let rel_b = marker_relative(in.pos_b, in.pos_b_low, in.translation, in.translation_low);
+    let is_tapered = wire_const.is_tapered > 0.5;
+    let is_world = wire_const.world_half_width > 0.0;
+
+    var final_clip: vec4<f32>;
+    var out_dist: f32;
+    var out_phase_s: f32;
+    var out_cap: vec2<f32>;
+    var out_cap_ends: vec3<f32>;
+
+    if is_world {
+        // Wide polylines have physical world-unit width (world_half_width or taper > 0).
+        // Expand the quad in 3D world space on the entity's plane (perpendicular to
+        // the segment and the plane normal), so the rectangle remains hosted rigidly
+        // on the 3D plane when the camera rotates, orbits, or tilts, matching CAD
+        // behavior and circle.wgsl planar arcs.
+        let world_hw_a = select(wire_const.world_half_width, in.taper_ratio.x * wire_const.world_half_width, is_tapered);
+        let world_hw_b = select(wire_const.world_half_width, in.taper_ratio.y * wire_const.world_half_width, is_tapered);
+        let cur_world_hw = mix(world_hw_a, world_hw_b, which_end);
+        let eff_hw = max(cur_world_hw, 0.5 * u.world_per_pixel);
+
+        let world_delta = rel_b - rel_a;
+        let world_len = length(world_delta);
+        var world_dir = vec3<f32>(1.0, 0.0, 0.0);
+        if world_len > 1e-6 {
+            world_dir = world_delta / world_len;
+        }
+
+        var norm = vec3<f32>(0.0, 0.0, 1.0);
+        if length(wire_const.marker_normal_scale.xyz) > 1e-4 {
+            norm = normalize(wire_const.marker_normal_scale.xyz);
+        }
+
+        var perp_world = cross(norm, world_dir);
+        if length(perp_world) < 1e-4 {
+            perp_world = cross(vec3<f32>(0.0, 1.0, 0.0), world_dir);
+            if length(perp_world) < 1e-4 {
+                perp_world = cross(vec3<f32>(1.0, 0.0, 0.0), world_dir);
+            }
+        }
+        perp_world = normalize(perp_world);
+
+        // A constant-width band slides each corner along the segment onto
+        // its joint's bisector (miter), so neighbours meet without a notch.
+        let miter = select(in.taper_ratio, vec2<f32>(0.0), is_tapered) * MITER_LIMIT;
+        let along = mix(miter.x, miter.y, which_end) * eff_hw * side;
+        let pos_rel = mix(rel_a, rel_b, which_end);
+        let world_pos = pos_rel + perp_world * (eff_hw * side) + world_dir * along;
+        var clip_pos = u.view_rot * vec4<f32>(world_pos, 1.0);
+        clip_pos = apply_draw_order(clip_pos, (in.depth.x) * u.draw_order_strength);
+
+        final_clip = clip_pos;
+        out_dist = mix(in.distances.x, in.distances.y, which_end) + along * (in.distances.y - in.distances.x) / max(world_len, 1e-6);
+        out_phase_s = mix(0.0, in.piece_len, which_end) + along * in.piece_len / max(world_len, 1e-6);
+        out_cap = vec2<f32>(which_end * world_len, eff_hw * side);
+        out_cap_ends = vec3<f32>(world_len, world_hw_a, world_hw_b);
+    } else {
+        // Thin wires expand in screen pixels facing the camera with rounded end caps / joints.
+        // Clipped to w = W_NEAR at the eye plane before the screen expansion (R1-011).
+        var clip_a = u.view_rot * vec4<f32>(rel_a, 1.0);
+        var clip_b = u.view_rot * vec4<f32>(rel_b, 1.0);
+        let behind_a = clip_a.w < W_NEAR;
+        let behind_b = clip_b.w < W_NEAR;
+        let eye_culled = behind_a && behind_b;
+        if behind_a && !behind_b {
+            clip_a = mix(clip_a, clip_b, (W_NEAR - clip_a.w) / (clip_b.w - clip_a.w));
+        }
+        if behind_b && !behind_a {
+            clip_b = mix(clip_b, clip_a, (W_NEAR - clip_b.w) / (clip_a.w - clip_b.w));
+        }
+        let screen_a = clip_a.xy / clip_a.w * u.viewport_size * 0.5;
+        let screen_b = clip_b.xy / clip_b.w * u.viewport_size * 0.5;
+        let segment = screen_b - screen_a;
+        let segment_length = length(segment);
+        var direction = vec2<f32>(1.0, 0.0);
+        if segment_length > 1e-4 {
+            direction = segment / segment_length;
+        }
+        let perpendicular = vec2<f32>(-direction.y, direction.x);
+        let clip_position = mix(clip_a, clip_b, which_end);
+
+        let half_width = resolve_hw(0.0, wire_const.world_half_width, wire_const.half_width);
+        let extension = which_end * 2.0 - 1.0;
+        let offset_px = perpendicular * half_width * side
+            + direction * half_width * extension;
+        let ndc_offset = offset_px / (u.viewport_size * 0.5);
+        var clip_pos_out = clip_position + vec4<f32>(ndc_offset * clip_position.w, 0.0, 0.0);
+        clip_pos_out = apply_draw_order(clip_pos_out, (in.depth.x) * u.draw_order_strength);
+
+        final_clip = clip_pos_out;
+        if eye_culled {
+            // Wholly behind the eye: place the expansion outside the clip volume.
+            final_clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        }
+        out_dist = mix(in.distances.x, in.distances.y, which_end)
+            + extension * half_width * u.world_per_pixel;
+        out_phase_s = mix(0.0, in.piece_len, which_end) + extension * half_width * u.world_per_pixel;
+        out_cap = vec2<f32>(which_end * segment_length + extension * half_width, half_width * side);
+        out_cap_ends = vec3<f32>(segment_length, half_width, half_width);
+    }
+
+    let scale = u.linetype_scale;
+    var min_element = wire_const.pattern_length * scale;
+    let elements = array<f32, 8>(
+        wire_const.pat0.x * scale,
+        wire_const.pat0.y * scale,
+        wire_const.pat0.z * scale,
+        wire_const.pat0.w * scale,
+        wire_const.pat1.x * scale,
+        wire_const.pat1.y * scale,
+        wire_const.pat1.z * scale,
+        wire_const.pat1.w * scale,
+    );
+    for (var i = 0u; i < 8u; i++) {
+        let value = abs(elements[i]);
+        if value > 0.0 && value < min_element {
+            min_element = value;
+        }
+    }
+
+    var out: VertexOut;
+    out.clip_pos = final_clip;
+    out.color = wire_const.color;
+    out.distance = out_dist;
+    out.cap = out_cap;
+    out.cap_ends = out_cap_ends;
+    out.pattern_length = wire_const.pattern_length * scale;
+    out.pat0 = wire_const.pat0 * scale;
+    out.pat1 = wire_const.pat1 * scale;
+    out.min_elem = min_element;
+    // A-type end dash and interior shift (R1-013), resolved per instance from the
+    // scaled period and this wire's split total (see `align_frac`).
+    let pat_len = wire_const.pattern_length * scale;
+    let scaled = array<f32, 8>(
+        wire_const.pat0.x * scale, wire_const.pat0.y * scale,
+        wire_const.pat0.z * scale, wire_const.pat0.w * scale,
+        wire_const.pat1.x * scale, wire_const.pat1.y * scale,
+        wire_const.pat1.z * scale, wire_const.pat1.w * scale,
+    );
+    var first_dash = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if scaled[i] > 0.0 { first_dash = scaled[i]; break; }
+    }
+    var align_end_v = wire_const.align_end * scale;
+    var align_shift = 0.0;
+    if wire_const.align_total > 0.0 {
+        if align_end_v <= 0.0 {
+            align_end_v = aligned_end_resolved(wire_const.align_total, first_dash, pat_len, align_frac(wire_const.align_whole, wire_const.align_rest, wire_const.pattern_length));
+        }
+        align_shift = (first_dash - align_end_v) / max(pat_len, 1e-30);
+    }
+    out.align_end = align_end_v;
+    out.align_total = wire_const.align_total;
+    out.align_shift = align_shift;
+    // The far end is measured from the split, not from the f32 distance (see
+    // wire.wgsl): (K_L − k) whole periods plus (R_L − r) from this piece's start.
+    var end_base = 1.0e30;
+    if wire_const.align_total > 0.0 && abs(wire_const.align_total - in.distances.x) < 1073741824.0 * wire_const.pattern_length {
+        end_base = f32(bitcast<i32>(wire_const.align_whole - in.phase_k)) * wire_const.pattern_length + (wire_const.align_rest - in.phase_r);
+    }
+    out.align_end_base = end_base;
+    // Pattern phase of this piece (R1-012, see `dash_phase`).
+    let phase_rate = u.inv_lambda / max(wire_const.pattern_length, 1e-30);
+    out.phase_s = out_phase_s;
+    out.phase_base = f32(in.phase_k * u.frac_step) * exp2(-32.0) + in.phase_r * phase_rate;
+    out.phase_rate = phase_rate;
+    return out;
+}
+
+// frac(L / (λP)) for the wire total L, from its split (A-type, R1-013); see
+// wire.wgsl, which states the error bound.
+fn align_frac(whole: u32, rest: f32, period: f32) -> f32 {
+    return fract(f32(whole * u.frac_step) * exp2(-32.0) + rest * u.inv_lambda / max(period, 1e-30));
+}
+
+// End dash of a per-wire "A"-type line (R1-013); see wire.wgsl, which states the
+// rule and why only frac(L / (λP)) is needed.
+fn aligned_end_resolved(total: f32, a: f32, pat_len: f32, frac_l: f32) -> f32 {
+    if total <= pat_len {
+        return total;
+    }
+    let pl = max(pat_len, 1e-30);
+    let q_small = (total - a) / pl;
+    var g: f32;
+    if q_small < 0.5 {
+        g = q_small - 1.0;
+    } else {
+        g = fract(frac_l - a / pl + 0.5) - 0.5;
+    }
+    var d = g * pl * 0.5 + a;
+    if d <= 1e-4 {
+        g = g + 1.0;
+        d = g * pl * 0.5 + a;
+    }
+    return clamp(d, 1e-4, total * 0.5);
+}
+
+// Pattern phase of a fragment in effective periods of the scaled pattern (R1-012);
+// the same rule as wire.wgsl's `dash_phase`, with the error bounds stated there.
+fn dash_phase(in: VertexOut) -> f32 {
+    return fract(in.phase_base + in.phase_s * in.phase_rate);
+}
+
+// `distance` is the distance from the wire start and `from_end` the distance to its
+// far end. `phase` is the fragment's place in the scaled pattern as a fraction of
+// one period (`dash_phase`). The aligned ("A"-type) walk lights the end regions,
+// then phases the interior from `phase` plus `align_shift`.
+fn in_dash(
+    distance: f32,
+    from_end: f32,
+    phase: f32,
+    pattern_length: f32,
+    pat0: vec4<f32>,
+    pat1: vec4<f32>,
+    align_end: f32,
+    align_total: f32,
+    align_shift: f32,
+) -> bool {
+    let elements = array<f32, 8>(
+        pat0.x, pat0.y, pat0.z, pat0.w,
+        pat1.x, pat1.y, pat1.z, pat1.w,
+    );
+    var count = 0u;
+    for (var i = 0u; i < 8u; i++) {
+        if elements[i] != 0.0 {
+            count = i + 1u;
+        }
+    }
+    var value: f32;
+    if align_total > 0.0 {
+        // The end regions are lit by the absolute distance; the interior resumes the
+        // pattern at `align_end` (resolved per instance, see `aligned_end_resolved`).
+        if distance <= align_end || from_end <= align_end {
+            return true;
+        }
+        value = fract(phase + align_shift) * pattern_length;
+    } else {
+        value = phase * pattern_length;
+    }
+    var position = 0.0;
+    let dot_half = u.world_per_pixel * 0.75;
+    for (var i = 0u; i < count; i++) {
+        let element = elements[i];
+        if element == 0.0 {
+            let delta = abs(value - position);
+            if min(delta, pattern_length - delta) <= dot_half {
+                return true;
+            }
+        } else if element > 0.0 {
+            if value >= position && value < position + element {
+                return true;
+            }
+            position += element;
+        } else {
+            position -= element;
+        }
+    }
+    return false;
+}
+
+fn clipped_cap(cap: vec2<f32>, ends: vec3<f32>) -> bool {
+    if cap.x < 0.0 {
+        return length(cap) > ends.y;
+    }
+    if cap.x > ends.x {
+        return length(vec2<f32>(cap.x - ends.x, cap.y)) > ends.z;
+    }
+    return false;
+}
+
+fn visible_fragment(in: VertexOut) -> bool {
+    if clipped_cap(in.cap, in.cap_ends) {
+        return false;
+    }
+    if in.pattern_length > 0.0 && in.min_elem >= u.world_per_pixel {
+        return in_dash(
+            in.distance,
+            in.align_end_base - in.phase_s,
+            dash_phase(in),
+            in.pattern_length,
+            in.pat0,
+            in.pat1,
+            in.align_end,
+            in.align_total,
+            in.align_shift,
+        );
+    }
+    return true;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if !visible_fragment(in) {
+        discard;
+    }
+    let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5);
+    return vec4<f32>(in.color.rgb, alpha);
+}
+
+@fragment
+fn fs_black(in: VertexOut) -> @location(0) vec4<f32> {
+    if !visible_fragment(in) {
+        discard;
+    }
+    let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5);
+    return vec4<f32>(0.0, 0.0, 0.0, alpha);
+}

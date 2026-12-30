@@ -1,0 +1,422 @@
+{
+  "name": "XMindWorks Statical",
+  "version": "1.0.0",
+  "group": "STATICALBUILDER",
+  "native_abi": 1,
+  "ribbon": "autocad/StaticalBuilder.UI/BuilderTools.cs",
+  "commands": [
+    {
+      "command": "SBCOLUMN",
+      "old": "COLUMN",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 13,
+      "handler": "Column",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Column",
+      "tip": "Place or convert columns. Edit size, rotation and state in Properties.",
+      "ribbon_line": 15,
+      "label_ar": "الأعمدة",
+      "engine_command": "COLUMN",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBBEAM",
+      "old": "BEAM",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 23,
+      "handler": "Beam",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Beam",
+      "tip": "Draw or convert a beam by its axis. Set width, depth, kind and justification.",
+      "ribbon_line": 17,
+      "label_ar": "الكمرات",
+      "engine_command": "BEAM",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBWALL",
+      "old": "WALL",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 33,
+      "handler": "Wall",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Wall",
+      "tip": "Draw a wall path with a structural thickness and state.",
+      "ribbon_line": 19,
+      "label_ar": "الحوائط",
+      "engine_command": "WALL",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBSLAB",
+      "old": "SLAB",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 43,
+      "handler": "Slab",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Slab",
+      "tip": "Pick a bay, convert a boundary or draw a slab and set its type.",
+      "ribbon_line": 21,
+      "label_ar": "البلاطات",
+      "engine_command": "SLAB",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBOPENING",
+      "old": "OPENING",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 53,
+      "handler": "Opening",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Opening",
+      "tip": "Cut a rectangular slab opening from two corners.",
+      "ribbon_line": 23,
+      "label_ar": "الفتحات",
+      "engine_command": "OPENING",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBLEVEL",
+      "old": "STRLEVEL",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 83,
+      "handler": "SlabLevel",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Slab level",
+      "tip": "Set a signed offset in metres for the selected slabs.",
+      "ribbon_line": 25,
+      "label_ar": "منسوب البلاطة",
+      "engine_command": "STRLEVEL",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCOLGROUP",
+      "old": "COLGROUP",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 63,
+      "handler": "ColumnGroup",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Group columns",
+      "tip": "Group selected columns into blocks by their state.",
+      "ribbon_line": 27,
+      "label_ar": "تجميع الأعمدة",
+      "engine_command": "COLGROUP",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCONVERTCOL",
+      "old": null,
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 94,
+      "handler": "ConvertColumns",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Convert -> Convert Columns",
+      "tip": "Convert closed rectangular polylines into structural columns (reads width, depth & rotation automatically).",
+      "label_ar": "تحويل أعمدة",
+      "engine_command": "COLUMN",
+      "preset": [
+        "Convert"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCONVERTBEAM",
+      "old": null,
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 103,
+      "handler": "ConvertBeams",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Convert -> Convert Beams",
+      "tip": "Convert lines, open polylines or multilines into structural beams trimmed at column faces.",
+      "label_ar": "تحويل كمرات",
+      "engine_command": "BEAM",
+      "preset": [
+        "Convert"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCONVERTSLAB",
+      "old": null,
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 112,
+      "handler": "ConvertSlabs",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Convert -> Convert Slabs",
+      "tip": "Convert closed polylines into structural slabs (supports Centrelines [CL] snapping onto beam axes).",
+      "label_ar": "تحويل بلاطات",
+      "engine_command": "SLAB",
+      "preset": [
+        "Convert"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCONVERTOPEN",
+      "old": null,
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 121,
+      "handler": "ConvertOpenings",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Elements",
+      "button": "Convert -> Convert Openings",
+      "tip": "Convert closed rectangular polylines into slab openings that trim hollow-block ribs and solid bands.",
+      "label_ar": "تحويل فتحات",
+      "engine_command": "OPENING",
+      "preset": [
+        "Convert"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBFOOTING",
+      "old": "STRFOOTING",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 103,
+      "handler": "Footing",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Foundations",
+      "button": "Footing",
+      "tip": "Place an isolated footing under a column. Set sizes, level and plain concrete in Properties.",
+      "ribbon_line": 30,
+      "label_ar": "قاعدة منفصلة",
+      "engine_command": "STRFOOTING",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBCOMBINE",
+      "old": "STRFOOTCOMBINE",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 125,
+      "handler": "CombineFootings",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Foundations",
+      "button": "Combined",
+      "tip": "Combine overlapping footings in one operation.",
+      "ribbon_line": 32,
+      "label_ar": "قاعدة مشتركة",
+      "engine_command": "STRFOOTCOMBINE",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBSTRIP",
+      "old": "STRFOOTSTRIP",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 145,
+      "handler": "StripFooting",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Foundations",
+      "button": "Strip",
+      "tip": "Select at least two aligned columns to form a strip footing.",
+      "ribbon_line": 34,
+      "label_ar": "قاعدة شريطية",
+      "engine_command": "STRFOOTSTRIP",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBSTRAP",
+      "old": "STRSTRAPBEAM",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 164,
+      "handler": "StrapBeam",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Foundations",
+      "button": "Strap beam",
+      "tip": "Start a strap beam for the connection between boundary and inner footings.",
+      "ribbon_line": 36,
+      "label_ar": "شداد",
+      "engine_command": "BEAM",
+      "preset": [
+        "K",
+        "Strap"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBPROPERTIES",
+      "old": "STRPALETTE",
+      "file": "autocad/StaticalBuilder.UI/PaletteCommands.cs",
+      "line": 17,
+      "handler": "ShowPalette",
+      "flags": [
+        "Modal",
+        "UsePickSet"
+      ],
+      "panel": "Properties",
+      "button": "Properties",
+      "tip": "Edit the active drawing tool or selected structural elements.",
+      "ribbon_line": 39,
+      "label_ar": "الخصائص",
+      "engine_command": null,
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": false
+    },
+    {
+      "command": "SBDXF",
+      "old": null,
+      "file": "autocad/StaticalBuilder/DxfCommands.cs",
+      "line": 13,
+      "handler": "FullDrawingDxf",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "DXF export",
+      "button": "Full DXF",
+      "tip": "Save a copy of the entire drawing including footings, blocks and annotations, in the drawing's original units.",
+      "ribbon_line": 42,
+      "label_ar": "الرسم كاملًا",
+      "engine_command": null,
+      "preset": [],
+      "dxf_units": "drawing",
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBETABSOUT",
+      "old": "ETABSOUT",
+      "file": "autocad/StaticalBuilder/DxfCommands.cs",
+      "line": 16,
+      "handler": "EtabsGeometryDxf",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "DXF export",
+      "button": "ETABS DXF",
+      "tip": "Export ETABS geometry in metres. Footing outlines are excluded. No ETABS installation is needed.",
+      "ribbon_line": 44,
+      "label_ar": "هندسة ETABS",
+      "engine_command": null,
+      "preset": [],
+      "dxf_units": "metres",
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBSET",
+      "old": "STRUCTSET",
+      "file": "autocad/StaticalBuilder/StructureCommands.cs",
+      "line": 23,
+      "handler": "StructuralSet",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "Redraw",
+        "NoBlockEditor"
+      ],
+      "panel": null,
+      "button": null,
+      "label_ar": "تعديل خاصية",
+      "engine_command": null,
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBDETAILS",
+      "old": "STRDETAILS",
+      "file": "autocad/StaticalBuilder/Messages.cs",
+      "line": 180,
+      "handler": "MessageDetails",
+      "flags": [
+        "Modal"
+      ],
+      "panel": null,
+      "button": null,
+      "label_ar": "الرسائل التفصيلية",
+      "engine_command": null,
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    }
+  ]
+}

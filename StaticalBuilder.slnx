@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/AutoCAD/">
+    <Project Path="autocad/StaticalBuilder/StaticalBuilder.csproj" />
+    <Project Path="autocad/StaticalBuilder.UI/StaticalBuilder.UI.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="tests/BuilderChecks/BuilderChecks.csproj" />
+    <Project Path="tests/CadReadback/CadReadback.csproj" />
+    <Project Path="tests/RibbonPreview/RibbonPreview.csproj" />
+    <Project Path="tests/SetupPreview/SetupPreview.csproj" />
+    <Project Path="tests/RibbonIntegration/RibbonIntegration.csproj" />
+  </Folder>
+</Solution>

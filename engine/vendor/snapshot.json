@@ -1,0 +1,22 @@
+{
+  "opencadcodec": {
+    "version": "0.6.0",
+    "source": "git+https://github.com/HakanSeven12/opencadcodec.git?rev=ab2eecd#ab2eecdbffc31120b5ad6d899f6fc67cf21ede39",
+    "archive_sha256": "cfcf2f66b1e58c22c75ede4fd8e554e37b6e7e1178141f9ae0773831488d6365",
+    "baseline_source_sha256": "291edf7cc7c1835b967d1d47d049487f505ea7d684062ae2c91f8583fb2acc91"
+  },
+  "opencadkernel": {
+    "version": "0.1.0",
+    "source": "git+https://github.com/HakanSeven12/opencadkernel.git?rev=bf44e68#bf44e6856f2582eb5df5038650b6a6910eb9dac5",
+    "archive_sha256": "f080a8fb834e7b512eb6462a83a6202ed25f03aa065d2db80a568d5bb0cda9bd"
+  },
+  "opencadkernel-constraints": {
+    "version": "0.1.0",
+    "source": "git+https://github.com/HakanSeven12/opencadkernel.git?rev=bf44e68#bf44e6856f2582eb5df5038650b6a6910eb9dac5"
+  },
+  "opencadgraph": {
+    "version": "0.1.0",
+    "source": "git+https://github.com/HakanSeven12/opencadgraph.git?rev=194e619#194e6192c9eca5c916371e7434b9fde18911aa6a",
+    "archive_sha256": "5ef8df52d5cc24f8a99b6e649384a32955b02de562f6bfa31279fd8d1b193c6b"
+  }
+}

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>12</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>XMindWorks-Statical-Setup</AssemblyName>
+    <RootNamespace>StaticalBuilder.Setup</RootNamespace>
+    <Company>XMindWorks</Company>
+    <Product>XMindWorks Statical</Product>
+    <Version>1.0.0</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('$(BuilderIcon)')">$(BuilderIcon)</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.Xml.Linq" />
+    <EmbeddedResource Include="xmindworks-mark.png" LogicalName="StaticalBuilder.Setup.xmindworks-mark.png" />
+    <EmbeddedResource Include="$(BuilderPayload)" LogicalName="StaticalBuilder.payload.zip" Condition="Exists('$(BuilderPayload)')" />
+  </ItemGroup>
+  <Target Name="RequireBundle" BeforeTargets="PrepareForBuild" Condition="!Exists('$(BuilderPayload)')">
+    <Error Text="Run Build.ps1 to provide the complete XMindWorks Statical payload." />
+  </Target>
+</Project>

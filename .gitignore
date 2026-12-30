@@ -1,0 +1,13 @@
+out/
+bin/
+obj/
+target/
+.refs/
+release/
+preview/
+__pycache__/
+.vs/
+*.user
+*.pdb
+*.log
+*.nupkg

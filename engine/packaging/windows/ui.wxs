@@ -1,0 +1,37 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Fragment>
+    <Property Id='WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT' Value='!(loc.Launch)' />
+    <Property Id='WIXUI_EXITDIALOGOPTIONALCHECKBOX' Value='1' />
+    <CustomAction
+      Id='LaunchApplication'
+      FileKey='OpenCADStudioEXE'
+      ExeCommand=''
+      Execute='immediate'
+      Return='asyncNoWait'
+      Impersonate='yes' />
+
+    <UI Id='OpenCADStudioUI'>
+      <UIRef Id='WixUI_FeatureTree' />
+      <!-- No licence page: Welcome goes straight to the install folder and
+           feature tree, and Back from there returns to Welcome. -->
+      <Publish
+        Dialog='WelcomeDlg'
+        Control='Next'
+        Event='NewDialog'
+        Value='CustomizeDlg'
+        Order='999'>NOT Installed</Publish>
+      <Publish
+        Dialog='CustomizeDlg'
+        Control='Back'
+        Event='NewDialog'
+        Value='WelcomeDlg'
+        Order='999'>NOT Installed</Publish>
+      <Publish
+        Dialog='ExitDialog'
+        Control='Finish'
+        Event='DoAction'
+        Value='LaunchApplication'>WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
+    </UI>
+  </Fragment>
+</Wix>

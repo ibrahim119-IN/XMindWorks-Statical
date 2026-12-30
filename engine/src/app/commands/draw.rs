@@ -1,0 +1,3765 @@
+use super::*;
+
+impl OpenCADStudio {
+    pub(super) fn dispatch_draw(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
+        match cmd {
+            // ── Draw commands ──────────────────────────────────────────────
+            "LINE" => {
+                use crate::modules::draw::draw::line::LineCommand;
+                let new_cmd = LineCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "MLINE" => {
+                use crate::modules::draw::draw::mline::MlineCommand;
+                let header = &self.tabs[i].scene.document.header;
+                let style_name = header.multiline_style.clone();
+                let scale = header.multiline_scale;
+                let justification = header.multiline_justification;
+                let styles = self.tabs[i]
+                    .scene
+                    .document
+                    .objects
+                    .iter()
+                    .filter_map(|(handle, object)| match object {
+                        codec::objects::ObjectType::MLineStyle(style) => {
+                            Some((*handle, style.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let cmd_obj = MlineCommand::with_styles(styles, style_name, scale, justification);
+                self.command_line.push_info(&cmd_obj.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(cmd_obj));
+            }
+
+            cmd if cmd == "WIPEOUT" || cmd == "WO" || cmd.starts_with("WIPEOUT ") => {
+                use crate::modules::draw::draw::wipeout::WipeoutCommand;
+                let args = cmd
+                    .split_once(' ')
+                    .map(|(_, r)| r.trim().to_uppercase())
+                    .unwrap_or_default();
+                let wo_cmd = match args.as_str() {
+                    "P" | "POLYLINE" => WipeoutCommand::new_polyline(),
+                    "R" | "RECTANGULAR" => WipeoutCommand::new_rectangular(),
+                    _ => WipeoutCommand::new_polygonal(
+                        crate::modules::draw::draw::wipeout::wipeout_frame_mode(
+                            &self.tabs[i].scene.document,
+                        ),
+                    ),
+                };
+                self.command_line.push_info(&wo_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(wo_cmd));
+            }
+
+            cmd if cmd == "IMAGE" || cmd == "IMAGEATTACH" || cmd == "IM" => {
+                return Some(Task::done(Message::ImagePick));
+            }
+
+            cmd if cmd == "IMAGEEMBED" => {
+                return Some(Task::done(Message::ImageEmbedPick));
+            }
+
+            "REVCLOUD" | "REVCLOUD_RECTANGULAR" | "REVCLOUD_POLYGONAL" | "REVCLOUD_FREEHAND" => {
+                use crate::modules::draw::draw::revcloud::RevCloudCommand;
+                let view_height = self.tabs[i].scene.camera.borrow().ortho_size() as f64 * 2.0;
+                let default_arc_length = (view_height * 0.0125).max(1.0e-6);
+                let sources = self.tabs[i]
+                    .scene
+                    .document
+                    .entities()
+                    .map(|entity| (entity.common().handle, entity.clone()))
+                    .collect();
+                let mut command = RevCloudCommand::new(default_arc_length, sources);
+                if let Some(mode) = cmd.strip_prefix("REVCLOUD_") {
+                    command.on_text_input(mode);
+                }
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            // -ATTEDIT on its own walks a picked block's attributes one at a time
+            // (B1-020); see AtteditWalkCommand.
+            "-ATTEDIT" => {
+                use crate::modules::draw::modify::attedit::AtteditWalkCommand;
+                let command = AtteditWalkCommand::new();
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+                return Some(Task::none());
+            }
+
+            // Command-line attribute editing on selected Insert entities. Bare
+            // ATTEDIT and the ATE alias launch the interactive editor instead
+            // (see the ATTEDIT arm in the inquiry family); the dash form with a
+            // tag is the quick-set entry point.
+            // Usage:
+            //   -ATTEDIT <tag> <v> — set attribute <tag> to <v> on selected Insert(s)
+            //   ATTEDIT <tag> <v>  — quick-set attribute <tag> to <v>
+            cmd if cmd.starts_with("ATTEDIT ")
+                || cmd.starts_with("-ATTEDIT ") =>
+            {
+                let rest = cmd
+                    .trim_start_matches("-ATTEDIT")
+                    .trim_start_matches("ATTEDIT")
+                    .trim();
+                let parts: Vec<&str> = rest.splitn(2, char::is_whitespace).collect();
+                let selected_handles: Vec<codec::Handle> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .iter()
+                    .map(|(h, _)| *h)
+                    .collect();
+                if selected_handles.is_empty() {
+                    self.command_line
+                        .push_error(crate::t!("ATTEDIT: select an Insert entity first.").as_ref());
+                } else {
+                    let mut found_any = false;
+                    for sh in &selected_handles {
+                        if let Some(codec::EntityType::Insert(ins)) = self.tabs[i]
+                            .scene
+                            .document
+                            .entities()
+                            .find(|e| e.common().handle == *sh)
+                        {
+                            found_any = true;
+                            if rest.is_empty() {
+                                // List attributes.
+                                if ins.attributes.is_empty() {
+                                    self.command_line.push_output(
+                                        crate::tf!("  Insert {:x}: no attributes.", sh.value())
+                                            .as_ref(),
+                                    );
+                                } else {
+                                    for attr in &ins.attributes {
+                                        self.command_line.push_output(
+                                            crate::tf!(
+                                                "  [{tag}] = {val}",
+                                                tag = attr.tag,
+                                                val = attr.get_value()
+                                            )
+                                            .as_ref(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !found_any {
+                        self.command_line.push_error(
+                            crate::t!("ATTEDIT: no Insert entities in selection.").as_ref(),
+                        );
+                    }
+                    // If tag + value supplied, mutate attributes.
+                    if parts.len() == 2 && !parts[0].is_empty() {
+                        let tag_up = parts[0].to_uppercase();
+                        let new_val = parts[1];
+                        let mut changed = 0usize;
+                        let mut locked_inserts = 0usize;
+                        self.push_undo_snapshot(i, "ATTEDIT");
+                        for sh in &selected_handles {
+                            if !matches!(
+                                self.tabs[i].scene.document.get_entity(*sh),
+                                Some(codec::EntityType::Insert(_))
+                            ) {
+                                continue;
+                            }
+                            if self.tabs[i].scene.is_layer_locked(*sh) {
+                                locked_inserts += 1;
+                                continue;
+                            }
+                            if let Some(codec::EntityType::Insert(ins)) = self.tabs[i]
+                                .scene
+                                .document
+                                .entities_mut()
+                                .find(|e| e.common().handle == *sh)
+                            {
+                                for attr in &mut ins.attributes {
+                                    if attr.tag.to_uppercase() == tag_up {
+                                        attr.set_value(new_val);
+                                        changed += 1;
+                                    }
+                                }
+                            }
+                        }
+                        self.report_locked_layer_skips(locked_inserts);
+                        if changed > 0 {
+                            self.tabs[i].dirty = true;
+                            self.command_line.push_output(
+                                crate::tf!(
+                                "ATTEDIT: updated {changed} attribute(s) [{tag_up}] = {new_val}.", changed = changed, tag_up = tag_up, new_val = new_val
+                            )
+                                .as_ref(),
+                            );
+                        } else {
+                            self.command_line.push_error(
+                                crate::tf!(
+                                    "ATTEDIT: tag '{tag_up}' not found in selection.",
+                                    tag_up = tag_up
+                                )
+                                .as_ref(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // ATTDISP sets ATTMODE: 0 hides every attribute, 1 shows the
+            // visible ones, 2 shows them all. The definitions are not touched.
+            "ATTDISP" => {
+                let command = crate::modules::draw::draw::attdef::AttdispCommand::new(
+                    self.tabs[i].scene.document.header.attribute_visibility,
+                );
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+            cmd if cmd.starts_with("ATTDISP ") => {
+                let mode = match cmd[8..].trim().to_ascii_uppercase().as_str() {
+                    "OFF" => 0,
+                    "ON" => 2,
+                    "NORMAL" | "N" => 1,
+                    _ => {
+                        self.command_line.push_error("Invalid option keyword.");
+                        return Some(Task::none());
+                    }
+                };
+                if self.tabs[i].scene.document.header.attribute_visibility != mode {
+                    self.push_undo_snapshot(i, "ATTDISP");
+                    self.tabs[i].scene.document.header.attribute_visibility = mode;
+                    self.tabs[i].dirty = true;
+                    self.tabs[i].scene.bump_geometry();
+                }
+                self.command_line.push_output("Regenerating model.");
+            }
+
+            "DONUT" => {
+                use crate::modules::draw::draw::donut::DonutCommand;
+                let cmd = DonutCommand::new();
+                self.command_line.push_info(&cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(cmd));
+            }
+
+            "CIRCLE" => {
+                use crate::modules::draw::draw::circle::CircleCommand;
+                let new_cmd = CircleCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "CIRCLE_CD" => {
+                use crate::modules::draw::draw::circle::CircleCDCommand;
+                let new_cmd = CircleCDCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "CIRCLE_2P" => {
+                use crate::modules::draw::draw::circle::Circle2PCommand;
+                let new_cmd = Circle2PCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "CIRCLE_3P" => {
+                use crate::modules::draw::draw::circle::Circle3PCommand;
+                let new_cmd = Circle3PCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "CIRCLE_TTR" => {
+                use crate::modules::draw::draw::circle::CircleTTRCommand;
+                let new_cmd = CircleTTRCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.pre_cmd_tangent = Some(self.snapper.is_on(crate::snap::SnapType::Tangent));
+                self.snapper.enabled.insert(crate::snap::SnapType::Tangent);
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "CIRCLE_TTT" => {
+                use crate::modules::draw::draw::circle::CircleTTTCommand;
+                let new_cmd = CircleTTTCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.pre_cmd_tangent = Some(self.snapper.is_on(crate::snap::SnapType::Tangent));
+                self.snapper.enabled.insert(crate::snap::SnapType::Tangent);
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "ARC" => {
+                use crate::modules::draw::draw::arc::ArcCommand;
+                let new_cmd = ArcCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_3P" => {
+                use crate::modules::draw::draw::arc::Arc3PCommand;
+                let new_cmd = Arc3PCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_CSE" => {
+                use crate::modules::draw::draw::arc::ArcCSECommand;
+                let new_cmd = ArcCSECommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SCE" => {
+                use crate::modules::draw::draw::arc::ArcSCECommand;
+                let new_cmd = ArcSCECommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SCA" => {
+                use crate::modules::draw::draw::arc::ArcSCACommand;
+                let new_cmd = ArcSCACommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SCL" => {
+                use crate::modules::draw::draw::arc::ArcSCLCommand;
+                let new_cmd = ArcSCLCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SEA" => {
+                use crate::modules::draw::draw::arc::ArcSEACommand;
+                let new_cmd = ArcSEACommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SER" => {
+                use crate::modules::draw::draw::arc::ArcSERCommand;
+                let new_cmd = ArcSERCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_SED" => {
+                use crate::modules::draw::draw::arc::ArcSEDCommand;
+                let new_cmd = ArcSEDCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_CSA" => {
+                use crate::modules::draw::draw::arc::ArcCSACommand;
+                let new_cmd = ArcCSACommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_CSL" => {
+                use crate::modules::draw::draw::arc::ArcCSLCommand;
+                let new_cmd = ArcCSLCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "ARC_CONT" => {
+                use crate::modules::draw::draw::arc::{continue_anchor, ArcContCommand};
+                // Prefer the anchor recorded when the last line/arc was drawn (it
+                // knows the true drawing-end tangent); otherwise fall back to the
+                // last line/arc found in the document (e.g. after a file load).
+                let seed = self.tabs[i].cont_anchor.or_else(|| {
+                    self.tabs[i]
+                        .scene
+                        .document
+                        .entities()
+                        .filter_map(|e| continue_anchor(e, None))
+                        .last()
+                });
+                match seed {
+                    Some((s, tangent)) => {
+                        self.last_point = Some(s);
+                        let new_cmd = ArcContCommand::new(s, tangent);
+                        self.command_line.push_info(&new_cmd.prompt());
+                        self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                    }
+                    None => {
+                        self.command_line.push_info(
+                            crate::t!("ARC Continue  No previous line or arc to continue.")
+                                .as_ref(),
+                        );
+                    }
+                }
+            }
+
+            "RECT" | "RECTANG" => {
+                use crate::modules::draw::draw::shapes::RectCommand;
+                let new_cmd = RectCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                if self.ortho_mode {
+                    self.rect_suppressed_ortho = true;
+                    self.ortho_mode = false;
+                }
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "RECT_ROT" => {
+                use crate::modules::draw::draw::shapes::RectRotCommand;
+                let new_cmd = RectRotCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                if self.ortho_mode {
+                    self.rect_suppressed_ortho = true;
+                    self.ortho_mode = false;
+                }
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "RECT_CEN" => {
+                use crate::modules::draw::draw::shapes::RectCenCommand;
+                let new_cmd = RectCenCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                if self.ortho_mode {
+                    self.rect_suppressed_ortho = true;
+                    self.ortho_mode = false;
+                }
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "POLY" | "POLYGON" => {
+                use crate::modules::draw::draw::shapes::PolyCommand;
+                let new_cmd = PolyCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "POLY_C" => {
+                use crate::modules::draw::draw::shapes::PolyCCommand;
+                let new_cmd = PolyCCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "POLY_E" => {
+                use crate::modules::draw::draw::shapes::PolyECommand;
+                let new_cmd = PolyECommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "PLINE" => {
+                use crate::modules::draw::draw::polyline::PlineCommand;
+                let new_cmd = PlineCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "3DPOLY" => {
+                use crate::modules::draw::draw::poly3d::Poly3dCommand;
+                let new_cmd = Poly3dCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "3DMESH" => {
+                use crate::modules::draw::draw::mesh3d::Mesh3dCommand;
+                let new_cmd = Mesh3dCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "3DFACE" => {
+                use crate::modules::draw::draw::face3d::Face3dCommand;
+                let new_cmd = Face3dCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "EDGE" => {
+                use crate::modules::draw::draw::face3d::FaceEdgeCommand;
+                let faces = self.tabs[i]
+                    .scene
+                    .document
+                    .entities()
+                    .filter_map(|entity| match entity {
+                        codec::EntityType::Face3D(face) => {
+                            Some((face.common.handle, face.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let new_cmd = FaceEdgeCommand::new(faces);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // 2D filled solid. Reached via SO / SOLID2D — the bare SOLID verb is
+            // currently the shaded-display toggle (token collision tracked).
+            "SOLID" | "SOLID2D" => {
+                use crate::modules::draw::draw::solid2d::Solid2dCommand;
+                let new_cmd = Solid2dCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "HELIX" => {
+                use crate::modules::draw::draw::helix::HelixCommand;
+                let new_cmd = HelixCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "TRACE" => {
+                use crate::modules::draw::draw::trace::TraceCommand;
+                let new_cmd = TraceCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "CENTERLINE" => {
+                use crate::modules::draw::draw::centerline::CenterLineCommand;
+                let settings = self.tabs[i].scene.centerline_settings();
+                let new_cmd = CenterLineCommand::new(settings);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "CENTERRESET" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                self.push_undo_snapshot(i, "CENTERRESET");
+                let count = self.tabs[i].scene.reset_centerlines(&handles)
+                    + self.tabs[i].scene.reset_center_marks(&handles);
+                if count > 0 {
+                    self.tabs[i].dirty = true;
+                }
+                self.command_line.push_output(&crate::tf!(
+                    "CENTERRESET: {count} center object(s) updated.",
+                    count = count
+                ));
+            }
+
+            "CENTERREASSOCIATE" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                let mark_targets: Vec<_> = handles
+                    .iter()
+                    .copied()
+                    .filter(|handle| {
+                        let Some(codec::EntityType::Line(line)) =
+                            self.tabs[i].scene.document.get_entity(*handle)
+                        else {
+                            return false;
+                        };
+                        codec::entities::CenterMarkAssociation::read(&line.common.extended_data)
+                            .is_some()
+                    })
+                    .collect();
+                if mark_targets.len() == 1 && handles.len() == 1 {
+                    use crate::modules::draw::draw::dimcenter::CenterMarkReassociateCommand;
+                    let new_cmd = CenterMarkReassociateCommand::new(mark_targets[0]);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                    return Some(self.finish_dispatch(cmd));
+                }
+                self.push_undo_snapshot(i, "CENTERREASSOCIATE");
+                let count = self.tabs[i]
+                    .scene
+                    .set_centerline_association(&handles, true)
+                    + self.tabs[i]
+                        .scene
+                        .set_center_mark_association(&handles, true);
+                if count > 0 {
+                    self.tabs[i].dirty = true;
+                }
+                self.command_line.push_output(&crate::tf!(
+                    "CENTERREASSOCIATE: {count} center object(s) associated.",
+                    count = count
+                ));
+            }
+
+            "CENTERDISASSOCIATE" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                self.push_undo_snapshot(i, "CENTERDISASSOCIATE");
+                let count = self.tabs[i]
+                    .scene
+                    .set_centerline_association(&handles, false)
+                    + self.tabs[i]
+                        .scene
+                        .set_center_mark_association(&handles, false);
+                if count > 0 {
+                    self.tabs[i].dirty = true;
+                }
+                self.command_line.push_output(&crate::tf!(
+                    "CENTERDISASSOCIATE: {count} center object(s) detached.",
+                    count = count
+                ));
+            }
+
+            "DIMCENTER" => {
+                use crate::modules::draw::draw::dimcenter::DimCenterCommand;
+                let document = &self.tabs[i].scene.document;
+                let (dimcen, dimscale) = document
+                    .dim_styles
+                    .get(&document.header.current_dimstyle_name)
+                    .map(|style| (style.dimcen, style.dimscale))
+                    .unwrap_or((0.09, 1.0));
+                let new_cmd = DimCenterCommand::new(dimcen, dimscale);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "CENTERMARK" => {
+                use crate::modules::draw::draw::dimcenter::CenterMarkCommand;
+                let settings = self.tabs[i].scene.centerline_settings();
+                let new_cmd = CenterMarkCommand::new(settings);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "SKETCH" => {
+                use crate::modules::draw::draw::sketch::SketchCommand;
+                let header = &self.tabs[i].scene.document.header;
+                let new_cmd = SketchCommand::new(
+                    header.sketch_type,
+                    header.sketch_increment,
+                    header.sketch_tolerance,
+                );
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "REVERSE" => {
+                use crate::modules::draw::modify::reverse::ReverseCommand;
+                if self.tabs[i].scene.selected.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let selection = SelectObjectsCommand::new("REVERSE");
+                    self.command_line.push_info(&selection.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(selection));
+                } else {
+                    let handles = self.selected_edit_targets(i, |_| true).unwrap_or_default();
+                    let replacements = handles
+                        .into_iter()
+                        .filter_map(|handle| {
+                            let entity = self.tabs[i].scene.document.get_entity(handle)?;
+                            ReverseCommand::reversed(entity)
+                                .map(|reversed| (handle, vec![reversed]))
+                        })
+                        .collect::<Vec<_>>();
+                    if !replacements.is_empty() {
+                        return Some(self.apply_cmd_result(
+                            crate::command::CmdResult::ReplaceMany(replacements, Vec::new()),
+                        ));
+                    }
+                }
+            }
+
+            "MEASUREGEOM" => {
+                use crate::modules::draw::inquiry::measuregeom::MeasureGeomCommand;
+                let new_cmd = MeasureGeomCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            // Measure dropdown entries: the same command, started in one mode.
+            "MEASUREGEOM_RADIUS" => {
+                use crate::modules::draw::inquiry::measuregeom::MeasureGeomCommand;
+                let new_cmd = MeasureGeomCommand::in_radius_mode();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "MEASUREGEOM_ANGLE" => {
+                use crate::modules::draw::inquiry::measuregeom::MeasureGeomCommand;
+                let new_cmd = MeasureGeomCommand::in_angle_mode();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // ── Modify commands ────────────────────────────────────────────
+            // MOVE works from picked points, so it already relocates entities
+            // in 3D; 3DMOVE is the same operation.
+            "MOVE" | "3DMOVE" => {
+                let mut handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                self.retain_unlocked_targets(i, &mut handles);
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("MOVE");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::translate::MoveCommand;
+                    let wires = self.tabs[i].scene.wire_models_for(&handles);
+                    let new_cmd = MoveCommand::new(handles, wires);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "COPY" => {
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("COPY");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::copy::CopyCommand;
+                    let wires = self.tabs[i].scene.wire_models_for(&handles);
+                    let new_cmd = CopyCommand::new(handles, wires);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "ROTATE" => {
+                // AutoCAD states the drawing's positive angle before it asks for objects.
+                let header = &self.tabs[i].scene.document.header;
+                let line = crate::modules::draw::modify::rotate::positive_angle_line(
+                    header.angle_direction != 0,
+                    header.angle_base,
+                );
+                self.command_line.push_output(&line);
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("ROTATE");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::rotate::RotateCommand;
+                    let wires = self.tabs[i].scene.wire_models_for(&handles);
+                    let new_cmd = RotateCommand::new(handles, wires);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "TORIENT" => {
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("TORIENT");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::torient::TorientCommand;
+                    let entities: Vec<_> = handles
+                        .iter()
+                        .filter_map(|&h| {
+                            self.tabs[i]
+                                .scene
+                                .document
+                                .get_entity(h)
+                                .cloned()
+                                .map(|e| (h, e))
+                        })
+                        .collect();
+                    let cam_rot = self.tabs[i].scene.camera.borrow().rotation;
+                    let right = cam_rot * glam::Vec3::X;
+                    let view_twist = right.y.atan2(right.x) as f64;
+                    let new_cmd = TorientCommand::new(entities, view_twist);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "POINT" | "MULTIPOINT" => {
+                use crate::modules::draw::draw::point::PointCommand;
+                let new_cmd = if cmd == "MULTIPOINT" {
+                    PointCommand::multiple()
+                } else {
+                    PointCommand::new()
+                };
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "RAY" => {
+                use crate::modules::draw::draw::ray::RayCommand;
+                let new_cmd = RayCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "XLINE" | "CONSTRUCTIONLINE" => {
+                use crate::modules::draw::draw::ray::XLineCommand;
+                let new_cmd = XLineCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "HATCH" => self.start_hatch_command(i, false),
+
+            "HATCHEDIT" => {
+                use crate::modules::draw::draw::hatchedit::HatcheditCommand;
+                // If a single hatch is already selected, skip the pick step.
+                let sel = self.tabs[i].scene.selected_entities();
+                if sel.len() == 1 {
+                    let (h, _) = sel[0];
+                    if let Some(model) = self.tabs[i].scene.hatches.get(&h).cloned() {
+                        let entity = self.tabs[i].scene.document.get_entity(h);
+                        let annotative = entity.is_some_and(|entity| {
+                            crate::scene::annotative::is_annotative(
+                                &self.tabs[i].scene.document,
+                                entity,
+                            )
+                        });
+                        let (scale, angle) = match entity {
+                            Some(codec::EntityType::Hatch(hatch)) => (
+                                hatch.pattern_scale as f32,
+                                hatch.pattern_angle.to_degrees() as f32,
+                            ),
+                            _ => (model.scale, model.angle_offset.to_degrees()),
+                        };
+                        let cmd = HatcheditCommand::with_handle(
+                            h,
+                            model.name.clone(),
+                            scale,
+                            angle,
+                            annotative,
+                        )
+                        .with_appearance(
+                            entity,
+                            self.tabs[i].scene.document.header.current_entity_color,
+                            self.tabs[i].scene.document.current_entity_transparency(),
+                        )
+                        .with_current_layer(self.tabs[i].scene.document.header.current_layer_name.clone())
+                        .with_origin(self.tabs[i].scene.document.hatch_origin());
+                        self.command_line.push_info(&cmd.prompt());
+                        self.tabs[i].active_cmd = Some(Box::new(cmd));
+                    } else {
+                        self.command_line.push_error(
+                            crate::t!("HATCHEDIT: selected entity is not a hatch.").as_ref(),
+                        );
+                    }
+                } else {
+                    let cmd = HatcheditCommand::new()
+                        .with_appearance(
+                            None,
+                            self.tabs[i].scene.document.header.current_entity_color,
+                            self.tabs[i].scene.document.current_entity_transparency(),
+                        )
+                        .with_current_layer(self.tabs[i].scene.document.header.current_layer_name.clone())
+                        .with_origin(self.tabs[i].scene.document.hatch_origin());
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                }
+            }
+
+            "GRADIENT" => self.start_hatch_command(i, true),
+
+            "BOUNDARY" => {
+                use crate::modules::draw::draw::hatch::BoundaryCommand;
+                let plane = if self.tabs[i].editing_model_space() {
+                    self.tabs[i].ucs_xform().working_plane()
+                } else {
+                    crate::command::WorkingPlane::default()
+                };
+                let sources = match self.tabs[i].scene.boundary_sources_on_plane(plane, 1.0e-6) {
+                    Ok(sources) => sources,
+                    Err(limit) => {
+                        self.command_line
+                            .push_error(&crate::scene::chord_limit_message("BOUNDARY", &limit));
+                        return Some(Task::none());
+                    }
+                };
+                let selected = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .iter()
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                let new_cmd = BoundaryCommand::new(sources, selected, plane);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "ELLIPSE" => {
+                use crate::modules::draw::draw::ellipse::EllipseCommand;
+                // Isocircle is offered while isometric drafting is on (PA1-008).
+                let isometric = self.isometric_drafting.then_some(self.iso_plane);
+                let new_cmd = EllipseCommand::with_isometric_snap(isometric);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // The ribbon's Center entry: ELLIPSE already at the centre step.
+            "ELLIPSE C" => {
+                use crate::modules::draw::draw::ellipse::EllipseCommand;
+                let new_cmd = EllipseCommand::center_flow();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "ELLIPSE_AXIS" => {
+                use crate::modules::draw::draw::ellipse::EllipseAxisCommand;
+                let new_cmd = EllipseAxisCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "ELLIPSE_ARC" => {
+                use crate::modules::draw::draw::ellipse::EllipseArcCommand;
+                let new_cmd = EllipseArcCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "SPLINE" | "SPLINECV" => {
+                use crate::modules::draw::draw::spline::SplineCommand;
+                let new_cmd = if cmd == "SPLINECV" {
+                    SplineCommand::control_vertices()
+                } else {
+                    SplineCommand::new()
+                }
+                .with_document(&self.tabs[i].scene.document);
+                if cmd == "SPLINE" {
+                    self.command_line.push_info(&new_cmd.settings_line());
+                }
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "SCALE" => {
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("SCALE");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::scale::ScaleCommand;
+                    let wires = self.tabs[i].scene.wire_models_for(&handles);
+                    let new_cmd = ScaleCommand::new(handles, wires);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "MIRROR" => {
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("MIRROR");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::mirror::MirrorCommand;
+                    let (wires, text_ghosts) = self.tabs[i].scene.mirror_preview_parts(&handles);
+                    let mirror_text = self.tabs[i].scene.document.header.mirror_text;
+                    let new_cmd = MirrorCommand::new(handles, wires, text_ghosts, mirror_text);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "ERASE" => {
+                if !self.erase_selection(i) {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("ERASE");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                }
+            }
+
+            // ── Persistent constraints ────────────────────────────────────
+            "CONSTRAINTBAR" | "CONSTRAINTBAR_OPTIONS" => {
+                use crate::modules::parametric::ConstraintBarOptionCommand;
+
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() && cmd == "CONSTRAINTBAR" {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let command =
+                        SelectObjectsCommand::routed("CONSTRAINTBAR", "CONSTRAINTBAR_OPTIONS");
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else if handles.is_empty() {
+                    self.command_line.push_output("No objects selected.");
+                } else {
+                    let command = ConstraintBarOptionCommand::new(handles);
+                    self.command_line.push_info(&command.prompt());
+                    self.command_line.set_step_options(command.options());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "GCSHOW" | "GCHIDE" | "DCSHOW" | "DCHIDE" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else {
+                    let scope = self.tabs[i].current_parametric_scope();
+                    let dimensional = cmd.starts_with("DC");
+                    let visible = !matches!(cmd, "GCHIDE" | "DCHIDE");
+                    let count = self.tabs[i].scene.set_parametric_constraint_visibility(
+                        scope,
+                        Some(&handles),
+                        dimensional,
+                        visible,
+                    );
+                    self.command_line.push_output(
+                        format!("{} constraint indicator(s) updated.", count).as_str(),
+                    );
+                }
+            }
+
+            "GCRESET" => {
+                let scope = self.tabs[i].current_parametric_scope();
+                let count = self.tabs[i]
+                    .scene
+                    .set_parametric_constraint_visibility(scope, None, false, true);
+                self.command_line
+                    .push_output(format!("{} constraint indicator(s) reset.", count).as_str());
+            }
+
+            "CONSTRAINTBAR_RESET" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    self.command_line.push_output("No objects selected.");
+                } else {
+                    let scope = self.tabs[i].current_parametric_scope();
+                    let count = self.tabs[i].scene.set_parametric_constraint_visibility(
+                        scope,
+                        Some(&handles),
+                        false,
+                        true,
+                    );
+                    self.command_line.push_output(
+                        format!("{} constraint bar(s) reset.", count).as_str(),
+                    );
+                }
+            }
+
+            "GCSHOWALL" | "GCHIDEALL" | "DCSHOWALL" | "DCHIDEALL" => {
+                let scope = self.tabs[i].current_parametric_scope();
+                let dimensional = cmd.starts_with("DC");
+                let visible = matches!(cmd, "GCSHOWALL" | "DCSHOWALL");
+                let count = self.tabs[i].scene.set_parametric_constraint_visibility(
+                    scope,
+                    None,
+                    dimensional,
+                    visible,
+                );
+                self.command_line
+                    .push_output(format!("{} constraint indicator(s) updated.", count).as_str());
+            }
+
+            "DELCONSTRAINT" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else {
+                    let scope = self.tabs[i].current_parametric_scope();
+                    let Some(before) = self.tabs[i].scene.parametric_constraint_set(scope).cloned()
+                    else {
+                        self.command_line.push_output("No constraints found.");
+                        return None;
+                    };
+                    let mut ids: Vec<_> = before
+                        .constraints
+                        .iter()
+                        .filter(|constraint| {
+                            constraint
+                                .refs
+                                .iter()
+                                .any(|reference| handles.contains(&reference.entity))
+                        })
+                        .map(|constraint| constraint.id)
+                        .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if ids.is_empty() {
+                        self.command_line.push_output("No constraints found.");
+                        return None;
+                    }
+                    let dimensions: Vec<codec::Handle> = ids
+                        .iter()
+                        .filter_map(|id| before.dimensions.get(id).copied())
+                        .collect();
+                    let parameters: Vec<String> = ids
+                        .iter()
+                        .filter_map(|id| before.get(*id))
+                        .filter_map(|constraint| match &constraint.driving_param {
+                            Some(crate::scene::named_parameters::DrivingValue::Named(name)) => {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let pending = self.begin_undo(
+                        i,
+                        "Delete constraints",
+                        handles.len(),
+                        dimensions.is_empty(),
+                    );
+                    self.tabs[i]
+                        .scene
+                        .record_undo_parametric_constraints_before(scope, before);
+                    let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
+                    for id in &ids {
+                        set.remove(*id);
+                    }
+                    self.purge_dimensional_extras(i, dimensions, parameters);
+                    self.tabs[i].scene.bump_constraints_epoch();
+                    let changes: Vec<_> = handles
+                        .iter()
+                        .copied()
+                        .map(|handle| (handle, crate::scene::ChangeKind::Modified))
+                        .collect();
+                    self.tabs[i].scene.bump_entities(&changes);
+                    self.tabs[i].dirty = true;
+                    self.refresh_properties();
+                    self.command_line
+                        .push_output(format!("{} constraint(s) deleted.", ids.len()).as_str());
+                    if let Some(pd) = pending {
+                        self.commit_undo_delta(i, pd);
+                    }
+                }
+            }
+
+            "CONSTRAINTSETTINGS" => {
+                self.auto_constrain_saved = Some(self.auto_constrain_settings.clone());
+                self.auto_constrain_selected_row = 0;
+                self.auto_constrain_distance_input =
+                    format!("{}", self.auto_constrain_settings.distance_tolerance);
+                self.auto_constrain_angle_input =
+                    format!("{}", self.auto_constrain_settings.angle_tolerance_deg);
+                self.active_modal = Some(crate::app::ModalKind::AutoConstrainSettings);
+            }
+
+            "AUTOCONSTRAIN" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::auto_constrain(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else {
+                    let scope = self.tabs[i].current_parametric_scope();
+                    let inferred = self.tabs[i]
+                        .scene
+                        .inferred_parametric_constraints(
+                            scope,
+                            &handles,
+                            &self.auto_constrain_settings,
+                        );
+                    if inferred.is_empty() {
+                        self.command_line.push_output(
+                            format!(
+                                "0 constraint(s) applied to {} object(s).",
+                                handles.len()
+                            )
+                            .as_str(),
+                        );
+                        self.tabs[i].scene.deselect_all();
+                        self.refresh_selected_grips();
+                    } else {
+                        let before = self.tabs[i]
+                            .scene
+                            .parametric_constraint_set(scope)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                crate::scene::parametric_constraints::ParametricConstraintSet::new(
+                                    scope,
+                                )
+                            });
+                        let pending = self.begin_undo(i, "Auto constrain", handles.len(), true);
+                        self.tabs[i]
+                            .scene
+                            .record_undo_parametric_constraints_before(scope, before);
+                        let count = inferred.len();
+                        for (kind, refs) in inferred {
+                            let id = self.tabs[i]
+                                .scene
+                                .parametric_constraint_set_mut(scope)
+                                .add(kind, refs, None);
+                            self.tabs[i].scene.note_parametric_constraint_applied(
+                                scope,
+                                id,
+                                self.constraint_bar_display,
+                            );
+                        }
+                        let changes: Vec<_> = handles
+                            .iter()
+                            .copied()
+                            .map(|handle| (handle, crate::scene::ChangeKind::Modified))
+                            .collect();
+                        self.tabs[i].scene.bump_entities_with_parametric_policy(
+                            &changes,
+                            &[],
+                            self.constraint_solve_mode,
+                        );
+                        self.tabs[i].dirty = true;
+                        self.refresh_properties();
+                        // Refused constraints roll the whole command back at the
+                        // commit below, which reports why; no success line then.
+                        if !self.tabs[i].scene.parametric_solve_refused() {
+                            self.command_line.push_output(
+                                format!(
+                                    "{} constraint(s) applied to {} object(s).",
+                                    count,
+                                    handles.len()
+                                )
+                                .as_str(),
+                            );
+                        }
+                        if let Some(pd) = pending {
+                            self.commit_undo_delta(i, pd);
+                        }
+                    }
+                }
+            }
+
+            "GCSMOOTH" => {
+                use crate::modules::parametric::SmoothConstraintCommand;
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    let command = SmoothConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else if handles.len() != 2 {
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(
+                        "Smooth requires an open spline first and a target curve second.",
+                    );
+                    let command = SmoothConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else {
+                    let first = self.tabs[i].scene.document.get_entity(handles[0]);
+                    let second = self.tabs[i].scene.document.get_entity(handles[1]);
+                    let refs = first.zip(second).and_then(|(first, second)| {
+                        SmoothConstraintCommand::preselected_refs(
+                            (first, handles[0]),
+                            (second, handles[1]),
+                        )
+                    });
+                    let Some(refs) = refs else {
+                        self.tabs[i].scene.deselect_all();
+                        self.command_line.push_error(
+                            "Smooth requires an open spline first and a line, arc, polyline segment or open spline second.",
+                        );
+                        let command = SmoothConstraintCommand::new();
+                        self.command_line.push_info(&command.prompt());
+                        self.tabs[i].active_cmd = Some(Box::new(command));
+                        return None;
+                    };
+                    use crate::command::CmdResult;
+                    use crate::scene::parametric_constraints::ConstraintKind;
+                    return Some(self.apply_cmd_result(CmdResult::AddParametricConstraint {
+                        kind: ConstraintKind::Smooth,
+                        refs,
+                        driving_param: None,
+                        label: "Smooth constraint",
+                    }));
+                }
+            }
+
+            // A pre-selection is not used: the reference always asks, and it
+            // gathers associative dimensions only.
+            "DCCONVERT" => {
+                use crate::modules::draw::select::SelectObjectsCommand;
+                self.tabs[i].scene.deselect_all();
+                let sel = SelectObjectsCommand::associative_dimensions(
+                    cmd,
+                    "DCCONVERTAPPLY",
+                    "Select associative dimensions to convert:",
+                );
+                self.command_line.push_info(&sel.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(sel));
+            }
+
+            // The gathered dimensions become dimensional constraints: each one
+            // keeps its dimension, which turns into the constraint's dynamic
+            // (or annotational) dimension driven by a new parameter.
+            "DCCONVERTAPPLY" => {
+                use crate::scene::named_parameters::DrivingValue;
+                use crate::scene::parametric_constraints::{
+                    dynamic_dimension_text, next_angular_parameter_name,
+                    next_dimensional_parameter_name, next_radial_parameter_name,
+                    ConstraintKind,
+                };
+
+                let scope = self.tabs[i].current_parametric_scope();
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                let annotational = self.constraint_form_annotational;
+                let mut table = self.tabs[i].scene.named_parameters().clone();
+                let mut conversions = Vec::new();
+                let mut refused = 0usize;
+                let mut locked = 0usize;
+                for handle in handles {
+                    if self.tabs[i].scene.is_layer_locked(handle) {
+                        locked += 1;
+                        continue;
+                    }
+                    // A dimension already driving a constraint is not converted
+                    // a second time.
+                    if crate::scene::parametric_constraints::dynamic_dimension_constraint(
+                        &self.tabs[i].scene.parametric_constraints,
+                        handle,
+                    )
+                    .is_some()
+                    {
+                        refused += 1;
+                        continue;
+                    }
+                    let Some((kind, refs, value)) =
+                        crate::scene::dimension_assoc::constraint_from_associative_dimension(
+                            &self.tabs[i].scene.document,
+                            handle,
+                        )
+                    else {
+                        refused += 1;
+                        continue;
+                    };
+                    let DrivingValue::Literal(measured) = value else {
+                        refused += 1;
+                        continue;
+                    };
+                    if self.tabs[i]
+                        .scene
+                        .validate_parametric_constraint(kind, &refs, Some(&DrivingValue::Literal(measured)))
+                        .is_err()
+                    {
+                        refused += 1;
+                        continue;
+                    }
+                    // The parameter is named after the constraint it drives,
+                    // as a constraint made by hand would be.
+                    let name = match kind {
+                        ConstraintKind::Radius => next_radial_parameter_name(&table, false),
+                        ConstraintKind::Diameter => next_radial_parameter_name(&table, true),
+                        ConstraintKind::Angle | ConstraintKind::Angle3Point => {
+                            next_angular_parameter_name(&table)
+                        }
+                        _ => next_dimensional_parameter_name(&table),
+                    };
+                    let expression =
+                        crate::scene::parametric_constraints::measured_expression(measured);
+                    if table.set(&name, &expression).is_err() {
+                        refused += 1;
+                        continue;
+                    }
+                    conversions.push((handle, kind, refs, name, expression, measured));
+                }
+                self.report_locked_layer_skips(locked);
+                if conversions.is_empty() {
+                    self.command_line
+                        .push_output(crate::t!("0 associative dimensions converted").as_ref());
+                    self.command_line.push_output(
+                        crate::tf!(
+                            "{refused} associative dimension(s) could not be converted",
+                            refused = refused
+                        )
+                        .as_ref(),
+                    );
+                    self.tabs[i].scene.deselect_all();
+                    self.refresh_properties();
+                    return None;
+                }
+                let constraints_before = self.tabs[i]
+                    .scene
+                    .parametric_constraint_set(scope)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::scene::parametric_constraints::ParametricConstraintSet::new(scope)
+                    });
+                let mut touched: Vec<_> = conversions
+                    .iter()
+                    .flat_map(|(_, _, refs, _, _, _)| refs.iter().map(|r| r.entity))
+                    .collect();
+                touched.sort_unstable();
+                touched.dedup();
+                // The constraints layer is made before the recording opens: a
+                // new layer inside it would cost the delta its entity undo.
+                if !annotational {
+                    self.tabs[i].scene.ensure_dynamic_dimension_layer();
+                }
+                let pending = self.begin_undo(
+                    i,
+                    "Convert dimensions to constraints",
+                    touched.len() + conversions.len(),
+                    false,
+                );
+                self.tabs[i]
+                    .scene
+                    .record_undo_parametric_constraints_before(scope, constraints_before);
+                self.tabs[i].scene.record_undo_named_parameters_before();
+                self.tabs[i].scene.named_parameters = table;
+                let format = self.tabs[i].scene.constraint_name_format;
+                let converted = conversions.len();
+                for (handle, kind, refs, name, expression, measured) in conversions {
+                    let angular =
+                        matches!(kind, ConstraintKind::Angle | ConstraintKind::Angle3Point);
+                    let decimals = angular.then(|| {
+                        crate::scene::parametric_constraints::angle_decimals(
+                            &self.tabs[i].scene.document,
+                            None,
+                        )
+                    });
+                    let text = dynamic_dimension_text(
+                        &name,
+                        measured,
+                        format,
+                        false,
+                        Some(&expression),
+                        annotational,
+                        decimals,
+                    );
+                    if let Some(codec::EntityType::Dimension(mut dimension)) =
+                        self.tabs[i].scene.document.get_entity(handle).cloned()
+                    {
+                        let before = self.tabs[i].scene.document.get_entity_arc(handle);
+                        self.tabs[i].scene.record_undo_before(handle, before);
+                        crate::entities::dimension::set_dimension_text_override(
+                            dimension.base_mut(),
+                            Some(text),
+                        );
+                        // The dynamic form lives on the reference's hidden
+                        // constraints layer in the constraint grey; the
+                        // annotational form stays where the dimension is.
+                        if !annotational {
+                            dimension.base_mut().common.layer =
+                                crate::scene::parametric_constraints::DYNAMIC_DIMENSION_LAYER
+                                    .to_string();
+                            dimension.base_mut().common.color = codec::types::Color::Rgb {
+                                r: 103,
+                                g: 109,
+                                b: 118,
+                            };
+                        }
+                        self.tabs[i]
+                            .scene
+                            .update_entity(codec::EntityType::Dimension(dimension));
+                    }
+                    let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
+                    let id = set.add(kind, refs, Some(DrivingValue::Named(name)));
+                    set.dimensions.insert(id, handle);
+                    self.tabs[i].scene.note_parametric_constraint_applied(
+                        scope,
+                        id,
+                        self.constraint_bar_display,
+                    );
+                }
+                let changes: Vec<_> = touched
+                    .into_iter()
+                    .map(|handle| (handle, crate::scene::ChangeKind::Modified))
+                    .collect();
+                self.tabs[i].scene.bump_entities(&changes);
+                self.tabs[i].scene.refresh_hidden_dynamic_dimensions();
+                self.tabs[i].scene.refresh_dynamic_dimension_scales(true);
+                self.tabs[i].scene.deselect_all();
+                self.tabs[i].dirty = true;
+                self.refresh_properties();
+                self.command_line
+                    .push_output(crate::tf!("{converted} associative dimensions converted", converted = converted).as_ref());
+                self.command_line.push_output(
+                    crate::tf!("{refused} associative dimension(s) could not be converted", refused = refused).as_ref(),
+                );
+                if let Some(pd) = pending {
+                    self.commit_undo_delta(i, pd);
+                }
+            }
+
+            "GCHORIZONTAL" | "VCONSTRAINT" | "GCVERTICAL" => {
+                use crate::command::{CmdResult, HorizontalConstraintSelection};
+                use crate::modules::parametric::HorizontalConstraintCommand;
+                use crate::scene::parametric_constraints::ConstraintKind;
+
+                // Vertical is Horizontal mirrored onto the working plane's Y
+                // axis: same picks, same 2Points flow, same reference types.
+                let vertical = cmd != "GCHORIZONTAL";
+                let (kind, axis, label) = if vertical {
+                    (ConstraintKind::Vertical, "Vertical", "Vertical constraint")
+                } else {
+                    (ConstraintKind::Horizontal, "Horizontal", "Horizontal constraint")
+                };
+                let new_command = || {
+                    if vertical {
+                        HorizontalConstraintCommand::vertical()
+                    } else {
+                        HorizontalConstraintCommand::new()
+                    }
+                };
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    let command = new_command();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else if handles.len() != 1 {
+                    self.command_line
+                        .push_error(&format!("{axis}: select exactly one compatible object."));
+                } else {
+                    let handle = handles[0];
+                    let reference = self.tabs[i]
+                        .scene
+                        .document
+                        .get_entity(handle)
+                        .and_then(|entity| {
+                            HorizontalConstraintCommand::preselected_reference(entity, handle)
+                        });
+                    if let Some(reference) = reference {
+                        let plane = self.tabs[i].ucs_xform().working_plane();
+                        let direction = if vertical { plane.y } else { plane.x };
+                        return Some(self.apply_cmd_result(CmdResult::AddHorizontalConstraint {
+                            kind,
+                            selection: HorizontalConstraintSelection::Reference(reference),
+                            direction: codec::types::Vector3::new(
+                                direction.x,
+                                direction.y,
+                                direction.z,
+                            ),
+                            label,
+                        }));
+                    }
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(&format!(
+                        "Invalid selection for {axis}. Select a line segment, polyline segment, text, MText, major or minor axis of ellipse or elliptical arc."
+                    ));
+                    let command = new_command();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "FXCONSTRAINT" | "GCFIX" => {
+                use crate::command::CmdResult;
+                use crate::modules::parametric::FixConstraintCommand;
+                use crate::scene::parametric_constraints::ConstraintKind;
+
+                // One preselected whole curve applies at once (ribbon
+                // "select first, then click"); anything else goes through
+                // the reference's own point-or-object prompt.
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if let [handle] = handles.as_slice() {
+                    let reference = self.tabs[i]
+                        .scene
+                        .document
+                        .get_entity(*handle)
+                        .and_then(|entity| {
+                            FixConstraintCommand::preselected_reference(entity, *handle)
+                        });
+                    if let Some(reference) = reference {
+                        return Some(self.apply_cmd_result(CmdResult::AddParametricConstraint {
+                            kind: ConstraintKind::Fixed,
+                            refs: vec![reference],
+                            driving_param: None,
+                            label: "Fixed constraint",
+                        }));
+                    }
+                }
+                if !handles.is_empty() {
+                    self.tabs[i].scene.deselect_all();
+                }
+                let command = FixConstraintCommand::new();
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            "CCONSTRAINT" | "GCCOINCIDENT" => {
+                use crate::modules::parametric::CoincidentConstraintCommand;
+                let new_cmd = CoincidentConstraintCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "GEOMCONSTRAINT" => {
+                use crate::modules::parametric::GeomConstraintCommand;
+                let new_cmd = GeomConstraintCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "DIMCONSTRAINT" => {
+                use crate::modules::parametric::DimConstraintMenuCommand;
+                self.command_line.push_output(&format!(
+                    "Current settings:  Constraint form = {}",
+                    self.constraint_form_name()
+                ));
+                let new_cmd = DimConstraintMenuCommand::new(self.dim_constraint_last);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "DCFORM" => {
+                use crate::modules::parametric::ConstraintFormCommand;
+                let new_cmd = ConstraintFormCommand::new(self.constraint_form_annotational);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // DCFORM's answer, then on into DIMCONSTRAINT's options as the
+            // reference does.
+            cmd if cmd.starts_with("DCFORM_SET ") => {
+                use crate::modules::parametric::DimConstraintMenuCommand;
+                self.constraint_form_annotational = cmd
+                    .trim_start_matches("DCFORM_SET ")
+                    .trim()
+                    .eq_ignore_ascii_case("Annotational");
+                self.command_line.push_output(&format!(
+                    "Current settings:  Constraint form = {}",
+                    self.constraint_form_name()
+                ));
+                let new_cmd = DimConstraintMenuCommand::new(self.dim_constraint_last);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // A dynamic dimension's value prompt (double-click).
+            cmd if cmd.starts_with("DCVALUE ") => {
+                let rest = cmd.trim_start_matches("DCVALUE ").trim();
+                if let Some((name, input)) = rest.split_once(' ') {
+                    self.apply_parameter_input(i, name.trim(), input);
+                }
+            }
+
+            "-PARAMETERS" => {
+                use crate::modules::parametric::ParametersCliCommand;
+                let new_cmd = ParametersCliCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            cmd if cmd.starts_with("-PARAMETERS ") => {
+                let rest = cmd.trim_start_matches("-PARAMETERS ").trim();
+                let (op, args) = rest.split_once(' ').unwrap_or((rest, ""));
+                match op {
+                    "LIST" => {
+                        let rule = "-".repeat(74);
+                        let rows: Vec<String> = {
+                            let table = self.tabs[i].scene.named_parameters();
+                            table
+                                .iter()
+                                .map(|parameter| {
+                                    let value =
+                                        self.tabs[i].scene.parameter_value_text(&parameter.name);
+                                    format!(
+                                        "Parameter: {:<12} Expression: {:<21} Value: {value}",
+                                        parameter.name, parameter.source
+                                    )
+                                })
+                                .collect()
+                        };
+                        self.command_line.push_output(&rule);
+                        for row in rows {
+                            self.command_line.push_output(&row);
+                        }
+                        self.command_line.push_output(&rule);
+                    }
+                    "NEW" => {
+                        if let Some((name, expression)) = args.split_once(' ') {
+                            self.create_parameter(i, name.trim(), expression.trim());
+                        }
+                    }
+                    "EDIT" => {
+                        use crate::modules::parametric::ParametersCliCommand;
+                        let name = args.trim().to_string();
+                        let old = {
+                            let table = self.tabs[i].scene.named_parameters();
+                            table.get(&name).map(|parameter| {
+                                let value = self.tabs[i].scene.parameter_value_text(&name);
+                                format!("Old Expression = {}, Value = {value}", parameter.source)
+                            })
+                        };
+                        match old {
+                            Some(line) => {
+                                self.command_line.push_output(&line);
+                                let new_cmd = ParametersCliCommand::edit_expression(name);
+                                self.command_line.push_info(&new_cmd.prompt());
+                                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                            }
+                            None => self
+                                .command_line
+                                .push_error(&format!("Parameter {name} not found.")),
+                        }
+                    }
+                    "SET" => {
+                        if let Some((name, expression)) = args.split_once(' ') {
+                            self.apply_parameter_input(i, name.trim(), expression.trim());
+                        }
+                    }
+                    "RENAME" => {
+                        if let Some((old, new)) = args.split_once(' ') {
+                            if let Err(error) = self.rename_parameter(i, old.trim(), new.trim()) {
+                                self.command_line.push_error(&error);
+                            }
+                        }
+                    }
+                    "DELETE" => self.delete_parameter(i, args.trim()),
+                    _ => {}
+                }
+            }
+
+            "EDCONSTRAINT" => {
+                use crate::modules::parametric::EqualDistanceConstraintCommand;
+                let new_cmd = EqualDistanceConstraintCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "QCONSTRAINT" | "GCPERPENDICULAR" => {
+                use crate::command::CmdResult;
+                use crate::modules::parametric::PerpendicularConstraintCommand;
+
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    let command = PerpendicularConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else if handles.len() != 2 {
+                    self.command_line
+                        .push_output("Select exactly two perpendicular-compatible objects.");
+                } else {
+                    let picks = handles
+                        .iter()
+                        .filter_map(|handle| {
+                            let entity = self.tabs[i].scene.document.get_entity(*handle)?;
+                            PerpendicularConstraintCommand::preselected_reference(entity, *handle)
+                        })
+                        .collect::<Vec<_>>();
+                    if picks.len() == 2 && picks[0].reference != picks[1].reference {
+                        return Some(self.apply_cmd_result(CmdResult::AddPerpendicularConstraint {
+                            first: picks[0].reference,
+                            second: picks[1].reference,
+                            first_fixed: picks[0].fixed_reference,
+                            second_start: picks[1].start_reference,
+                            label: "Perpendicular constraint",
+                        }));
+                    }
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(
+                        "Invalid selection for Perpendicular. Select a line segment, polyline segment, text, MText, major or minor axis of ellipse or elliptical arc.",
+                    );
+                    let command = PerpendicularConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "TCONSTRAINT" => {
+                use crate::command::CmdResult;
+                use crate::modules::parametric::TangentConstraintCommand;
+
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    let command = TangentConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else if handles.len() != 2 {
+                    self.command_line
+                        .push_output("Select exactly two tangent-compatible objects.");
+                } else {
+                    let refs = handles
+                        .iter()
+                        .filter_map(|handle| {
+                            let entity = self.tabs[i].scene.document.get_entity(*handle)?;
+                            TangentConstraintCommand::preselected_reference(entity, *handle)
+                        })
+                        .collect::<Vec<_>>();
+                    if refs.len() == 2 && refs[0] != refs[1] {
+                        return Some(self.apply_cmd_result(CmdResult::AddTangentConstraint {
+                            first: refs[0],
+                            second: refs[1],
+                            label: "Tangent constraint",
+                        }));
+                    }
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(
+                        "Invalid selection for Tangent. Select a line, polyline segment, circle, arc or ellipse.",
+                    );
+                    let command = TangentConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "ECONSTRAINT" | "GCEQUAL" => {
+                use crate::modules::parametric::EqualConstraintCommand;
+                // Both objects are picked inside the command, as in the
+                // reference; a selection made beforehand is not used.
+                self.tabs[i].scene.deselect_all();
+                let command = EqualConstraintCommand::new();
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            "PCONSTRAINT" | "LCONSTRAINT" | "NRCONSTRAINT" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else if handles.len() != 2 {
+                    self.command_line.push_output(
+                        "Select exactly two entities (first = reference, second = the one that moves), then run this constraint again.",
+                    );
+                } else {
+                    use crate::command::CmdResult;
+                    use crate::scene::parametric_constraints::{ConstraintKind, ParametricRef};
+                    let (kind, label) = match cmd {
+                        "PCONSTRAINT" => (ConstraintKind::Parallel, "Parallel constraint"),
+                        "LCONSTRAINT" => (ConstraintKind::Colinear, "Colinear constraint"),
+                        _ => (ConstraintKind::Normal, "Normal constraint"),
+                    };
+                    return Some(self.apply_cmd_result(CmdResult::AddParametricConstraint {
+                        kind,
+                        refs: vec![
+                            ParametricRef::whole(handles[0]),
+                            ParametricRef::whole(handles[1]),
+                        ],
+                        driving_param: None,
+                        label,
+                    }));
+                }
+            }
+
+            "GCCONCENTRIC" => {
+                use crate::command::CmdResult;
+                use crate::modules::parametric::ConcentricConstraintCommand;
+
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    let command = ConcentricConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else {
+                    let refs = handles
+                        .iter()
+                        .filter_map(|handle| {
+                            let entity = self.tabs[i].scene.document.get_entity(*handle)?;
+                            ConcentricConstraintCommand::preselected_reference(entity, *handle)
+                        })
+                        .collect::<Vec<_>>();
+                    if handles.len() == 2 && refs.len() == 2 && refs[0] != refs[1] {
+                        return Some(self.apply_cmd_result(CmdResult::AddConcentricConstraint {
+                            first: refs[0],
+                            second: refs[1],
+                            label: "Concentric constraint",
+                        }));
+                    }
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(
+                        "Invalid selection for Concentric. Select a circle, arc, ellipse or polyline arc segment.",
+                    );
+                    let command = refs
+                        .first()
+                        .copied()
+                        .map(ConcentricConstraintCommand::with_first)
+                        .unwrap_or_else(ConcentricConstraintCommand::new);
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "SYCONSTRAINT" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::parametric::SymmetricConstraintCommand;
+                    let command = SymmetricConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                } else {
+                    use crate::command::{
+                        CmdResult, SymmetricConstraintSelection,
+                    };
+                    use crate::modules::parametric::SymmetricConstraintCommand;
+
+                    let refs = (handles.len() == 3).then(|| {
+                        let first = self.tabs[i].scene.document.get_entity(handles[0])?;
+                        let second = self.tabs[i].scene.document.get_entity(handles[1])?;
+                        let axis = self.tabs[i].scene.document.get_entity(handles[2])?;
+                        SymmetricConstraintCommand::preselected_refs(
+                            (first, handles[0]),
+                            (second, handles[1]),
+                            (axis, handles[2]),
+                        )
+                    }).flatten();
+                    if let Some([first, second, axis]) = refs {
+                        return Some(self.apply_cmd_result(CmdResult::AddSymmetricConstraint {
+                            selection: SymmetricConstraintSelection::Objects(first, second),
+                            axis,
+                            label: "Symmetric constraint",
+                        }));
+                    }
+                    self.tabs[i].scene.deselect_all();
+                    self.command_line.push_error(
+                        "Symmetric: select two compatible objects followed by a line axis.",
+                    );
+                    let command = SymmetricConstraintCommand::new();
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                }
+            }
+
+            "CPCONSTRAINT" | "MPCONSTRAINT" | "OCCONSTRAINT" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else if handles.len() != 1 {
+                    self.command_line.push_output(
+                        "Select exactly one entity (the circle or line the point should attach to), then run this constraint again.",
+                    );
+                } else {
+                    use crate::modules::parametric::PointOnEntityConstraintCommand;
+                    use crate::scene::parametric_constraints::ConstraintKind;
+                    let (name, kind, label) = match cmd {
+                        "CPCONSTRAINT" => (
+                            "CPCONSTRAINT",
+                            ConstraintKind::CenterPoint,
+                            "Center point constraint",
+                        ),
+                        "MPCONSTRAINT" => (
+                            "MPCONSTRAINT",
+                            ConstraintKind::Midpoint,
+                            "Midpoint constraint",
+                        ),
+                        _ => (
+                            "OCCONSTRAINT",
+                            ConstraintKind::PointOnCurve,
+                            "Point on curve constraint",
+                        ),
+                    };
+                    let new_cmd =
+                        PointOnEntityConstraintCommand::new(name, kind, handles[0], label);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+
+            "DCLINEAR" | "DCHORIZONTAL" | "DCVERTICAL" | "DCALIGNED" => {
+                use crate::modules::parametric::{DimConstraintAxis, DimConstraintCommand};
+                use crate::scene::parametric_constraints::next_dimensional_parameter_name;
+                let axis = match cmd {
+                    "DCHORIZONTAL" => DimConstraintAxis::Horizontal,
+                    "DCVERTICAL" => DimConstraintAxis::Vertical,
+                    "DCALIGNED" => DimConstraintAxis::Aligned,
+                    _ => DimConstraintAxis::Linear,
+                };
+                self.dim_constraint_last = match cmd {
+                    "DCHORIZONTAL" => "Horizontal",
+                    "DCVERTICAL" => "Vertical",
+                    "DCALIGNED" => "Aligned",
+                    _ => "Linear",
+                };
+                let name = next_dimensional_parameter_name(self.tabs[i].scene.named_parameters());
+                // Both constraint points are picked inside the command.
+                self.tabs[i].scene.deselect_all();
+                let command = DimConstraintCommand::new(axis, name);
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            "DCRADIUS" | "DCDIAMETER" => {
+                use crate::modules::parametric::{DimConstraintAxis, DimConstraintCommand};
+                use crate::scene::parametric_constraints::next_radial_parameter_name;
+                let diameter = cmd == "DCDIAMETER";
+                // Run on its own either one leaves DIMCONSTRAINT's default
+                // alone; the Dispatch arm sets it when DIMCONSTRAINT is what
+                // asked for this command.
+                // The reference asks for the circle itself, whatever is
+                // selected, so a pick-first set is left alone.
+                let name = next_radial_parameter_name(
+                    self.tabs[i].scene.named_parameters(),
+                    diameter,
+                );
+                let command = DimConstraintCommand::new(
+                    if diameter {
+                        DimConstraintAxis::Diameter
+                    } else {
+                        DimConstraintAxis::Radius
+                    },
+                    name,
+                );
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            "DCONSTRAINT" => {
+                let handles = self.tabs[i].scene.selected_handles_in_order();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let sel = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&sel.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(sel));
+                } else if handles.len() != 1 {
+                    self.command_line.push_output(
+                        "Select exactly one line or circle, then run this constraint again.",
+                    );
+                } else {
+                    use crate::modules::parametric::{DistanceConstraintCommand, DistanceMode};
+                    let (command_name, mode) = match cmd {
+                        "DCLINEAR" => ("DCLINEAR", DistanceMode::Linear),
+                        "DCHORIZONTAL" => ("DCHORIZONTAL", DistanceMode::X),
+                        "DCVERTICAL" => ("DCVERTICAL", DistanceMode::Y),
+                        "DCALIGNED" => ("DCALIGNED", DistanceMode::Aligned),
+                        _ => ("DCONSTRAINT", DistanceMode::Auto),
+                    };
+                    match DistanceConstraintCommand::with_mode(
+                        &self.tabs[i].scene,
+                        handles[0],
+                        command_name,
+                        mode,
+                    ) {
+                        Some(new_cmd) => {
+                            self.command_line.push_info(&new_cmd.prompt());
+                            self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                        }
+                        None => self
+                            .command_line
+                            .push_output("Select a line or a circle for a distance constraint."),
+                    }
+                }
+            }
+
+            "ACONSTRAINT" | "DCANGULAR" => {
+                use crate::modules::parametric::{DimConstraintAxis, DimConstraintCommand};
+                use crate::scene::parametric_constraints::{
+                    angle_decimals, next_angular_parameter_name,
+                };
+                self.dim_constraint_last = "ANgular";
+                let name = next_angular_parameter_name(self.tabs[i].scene.named_parameters());
+                let decimals = angle_decimals(&self.tabs[i].scene.document, None);
+                // Both sides are picked inside the command.
+                self.tabs[i].scene.deselect_all();
+                let command = DimConstraintCommand::new(DimConstraintAxis::Angular, name)
+                    .with_angle_decimals(decimals);
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            // ── Model commands (3D primitives) ─────────────────────────────
+            "CYLINDER" => {
+                use crate::modules::model::cylinder_cmd::CylinderCommand;
+                let new_cmd = CylinderCommand::new();
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            "BOX" | "WEDGE" | "CONE" | "SPHERE" | "PYRAMID" | "PYR" | "TORUS" => {
+                use crate::modules::model::primitive_cmd::PrimitiveCommand;
+                let new_cmd = PrimitiveCommand::new(cmd);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "SHELL" | "SOLIDEDIT" => {
+                use crate::modules::model::shell_cmd::ShellCommand;
+                let selected = self
+                    .selected_edit_targets(i, |entity| {
+                        matches!(entity, codec::EntityType::Solid3D(_))
+                    })
+                    .unwrap_or_default();
+                // `then_some` evaluates its argument eagerly: indexing an empty
+                // selection here crashed the app when SHELL was started with
+                // nothing selected.
+                let target = match selected.as_slice() {
+                    [handle] => Some(*handle),
+                    _ => None,
+                };
+                let new_cmd = if cmd == "SHELL" {
+                    ShellCommand::direct(target)
+                } else {
+                    ShellCommand::solid_edit(target)
+                };
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            // ── Solid booleans ─────────────────────────────────────────────
+            "UNION" => {
+                use crate::modules::model::boolean_cmd::BoolOp;
+                if self.union_ready() {
+                    return Some(self.solid_boolean(BoolOp::Union));
+                }
+                use crate::modules::draw::select::SelectObjectsCommand;
+                let selection = SelectObjectsCommand::plain("UNION", "UNIONAPPLY");
+                self.command_line.push_info(&selection.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(selection));
+            }
+
+            "UNIONAPPLY" => {
+                use crate::modules::model::boolean_cmd::BoolOp;
+                return Some(self.solid_boolean(BoolOp::Union));
+            }
+
+            "INTERSECT" => {
+                use crate::modules::model::boolean_cmd::BoolOp;
+                if !self.intersect_ready() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let selection = SelectObjectsCommand::new(cmd);
+                    self.command_line.push_info(&selection.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(selection));
+                } else {
+                    return Some(self.solid_boolean(BoolOp::Intersect));
+                }
+            }
+
+            "SUBTRACT" => {
+                use crate::modules::model::boolean_cmd::SubtractCommand;
+                let targets = self.selected_edit_targets(i, |entity| {
+                    matches!(
+                        entity,
+                        codec::EntityType::Solid3D(_)
+                            | codec::EntityType::Region(_)
+                            | codec::EntityType::Surface(_)
+                            | codec::EntityType::Mesh(_)
+                            | codec::EntityType::PolygonMesh(_)
+                            | codec::EntityType::PolyfaceMesh(_)
+                    )
+                });
+                // Only locked bases were selected: the skip is reported and nothing starts.
+                if targets.as_ref().is_some_and(|handles| handles.is_empty()) {
+                    return Some(Task::none());
+                }
+                let (bases, bases_have_mesh) = {
+                    let scene = &self.tabs[i].scene;
+                    let bases = targets.unwrap_or_default();
+                    let bases_have_mesh = bases.iter().any(|handle| {
+                        matches!(
+                            scene.document.get_entity(*handle),
+                            Some(
+                                codec::EntityType::Mesh(_)
+                                    | codec::EntityType::PolygonMesh(_)
+                                    | codec::EntityType::PolyfaceMesh(_)
+                            )
+                        )
+                    });
+                    (bases, bases_have_mesh)
+                };
+                self.tabs[i].scene.deselect_all();
+                let subtract = SubtractCommand::new(bases, bases_have_mesh);
+                self.command_line.push_info(&subtract.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(subtract));
+            }
+
+            // INTERFERE — the overlaps of a first and a second set of solids, asked for in turn.
+            "INTERFERE" => {
+                use crate::modules::model::boolean_cmd::InterfereCommand;
+                self.tabs[i].scene.deselect_all();
+                let interfere = InterfereCommand::new();
+                self.command_line.push_info(&interfere.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(interfere));
+            }
+
+            // FLATSHOT — flatten the selected solid's edges to 2D lines at Z=0.
+            "FLATSHOT" => {
+                return Some(self.solid_flatshot());
+            }
+
+            // CONVTOSURFACE — convert the selected solid(s) to surface entities.
+            "CONVTOSURFACE" => {
+                return Some(self.solid_convtosurface());
+            }
+
+            "POLYSOLID" => {
+                use crate::modules::model::polysolid_cmd::PolysolidCommand;
+                let preselected = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .find(|(_, entity)| {
+                        matches!(
+                            entity,
+                            codec::EntityType::Line(_)
+                                | codec::EntityType::Arc(_)
+                                | codec::EntityType::Circle(_)
+                                | codec::EntityType::Ellipse(_)
+                                | codec::EntityType::LwPolyline(_)
+                                | codec::EntityType::Spline(_)
+                        )
+                    })
+                    .map(|(handle, entity)| (handle, entity.clone()));
+                let c = PolysolidCommand::new(preselected);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+
+            // SPLINEFIT — fit a smooth spline through the selected polyline's points.
+            "SPLINEFIT" | "FITSPLINE" => {
+                return Some(self.fit_spline());
+            }
+
+            // REGION — convert exact closed planar profiles into regions.
+            "REGION" | "REG" => {
+                if self.tabs[i].scene.selected_entities().is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let command = SelectObjectsCommand::new("REGION");
+                    self.command_line.push_info(&command.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(command));
+                    return Some(iced::Task::none());
+                }
+                use codec::entities::Region;
+                use codec::types::Vector3;
+                let mut regions = Vec::new();
+                let mut sources = Vec::new();
+                for (handle, e) in self.tabs[i].scene.selected_entities().iter() {
+                    if !matches!(e, codec::EntityType::Region(_)) {
+                        let Some((plane, loops, true)) =
+                            crate::scene::model::presspull_model::profile_geometry(e)
+                        else {
+                            continue;
+                        };
+                        let Some(body) = kernel::brep::planar_region(plane, &loops) else {
+                            continue;
+                        };
+                        let mut region = Region::new();
+                        region.point_of_reference =
+                            Vector3::new(plane.origin[0], plane.origin[1], plane.origin[2]);
+                        region.common.layer = self.tabs[i].active_layer.clone();
+                        regions.push((region, body));
+                        sources.push(*handle);
+                    }
+                }
+                // Open inputs must share one geometric plane, independently of the UCS.
+                // Open objects that no plane holds are unusable: they stay in the drawing
+                // and are reported, while closed loops still become regions.
+                let (open_handles, open_curves): (Vec<_>, Vec<_>) = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .iter()
+                    .filter(|(handle, _)| !sources.contains(handle))
+                    .filter_map(|(handle, entity)| {
+                        crate::entities::curve::entity_curve(entity).map(|curve| (*handle, curve))
+                    })
+                    .unzip();
+                let open_plane = kernel::space::common_curve_plane(&open_curves, 1.0e-6);
+                let plane_found = open_plane.is_some();
+                let unusable_message = if open_curves.is_empty() || plane_found {
+                    None
+                } else if kernel::space::curves_are_colinear(&open_curves, 1.0e-6) {
+                    Some("All open edges cannot be colinear.")
+                } else {
+                    Some("REGION: open objects must form coplanar, noncollinear boundaries.")
+                };
+                if let Some(plane) = open_plane {
+                    let working_plane = crate::command::WorkingPlane::new(
+                        glam::DVec3::from_array(plane.origin),
+                        glam::DVec3::from_array(plane.x_axis),
+                        glam::DVec3::from_array(plane.y_axis),
+                    );
+                    let selected_handles: rustc_hash::FxHashSet<_> = self.tabs[i]
+                        .scene
+                        .selected_entities()
+                        .iter()
+                        .map(|(handle, _)| *handle)
+                        .collect();
+                    let mut boundary_sources = match self.tabs[i]
+                        .scene
+                        .boundary_sources_on_plane(working_plane, 1.0e-6)
+                    {
+                        Ok(sources) => sources,
+                        Err(limit) => {
+                            self.command_line
+                                .push_error(&crate::scene::chord_limit_message("REGION", &limit));
+                            return Some(Task::none());
+                        }
+                    };
+                    boundary_sources.retain(|handle, _| {
+                        selected_handles.contains(handle) && !sources.contains(handle)
+                    });
+                    for ring in crate::scene::boundary_faces(&boundary_sources, 1.0e-6) {
+                        let paths = crate::scene::exact_hatch_paths(
+                            std::slice::from_ref(&ring),
+                            &[0],
+                            &boundary_sources,
+                            1.0e-6,
+                        );
+                        let Some(path) = paths.first() else {
+                            continue;
+                        };
+                        let Some(curves) = path
+                            .edges
+                            .iter()
+                            .map(crate::entities::hatch::edge_curve)
+                            .collect::<Option<Vec<_>>>()
+                        else {
+                            continue;
+                        };
+                        let Some(body) = kernel::brep::planar_region(plane, &[curves]) else {
+                            continue;
+                        };
+                        let mut region = Region::new();
+                        region.point_of_reference =
+                            Vector3::new(plane.origin[0], plane.origin[1], plane.origin[2]);
+                        region.common.layer = self.tabs[i].active_layer.clone();
+                        regions.push((region, body));
+                        sources.extend(crate::scene::ring_source_handles(&ring, &boundary_sources));
+                    }
+                }
+                // Open objects that no region took are kept and reported.
+                let stray_open = if plane_found {
+                    open_handles
+                        .iter()
+                        .filter(|handle| !sources.contains(*handle))
+                        .count()
+                } else {
+                    0
+                };
+                let loops = regions.len();
+                let loops_line = if loops == 1 {
+                    crate::tf!("{count} loop extracted.", count = loops).to_string()
+                } else {
+                    crate::tf!("{count} loops extracted.", count = loops).to_string()
+                };
+                let regions_line = if loops == 1 {
+                    crate::tf!("{count} Region created.", count = loops).to_string()
+                } else {
+                    crate::tf!("{count} Regions created.", count = loops).to_string()
+                };
+                if regions.is_empty() {
+                    // Nothing can be made: the command is refused and changes nothing.
+                    self.command_line.push_error(unusable_message.unwrap_or(
+                        "REGION: select closed planar profiles or connected coplanar edges.",
+                    ));
+                    if !open_curves.is_empty() {
+                        self.command_line.push_output(&loops_line);
+                        self.command_line.push_output(&regions_line);
+                    }
+                } else {
+                    self.push_undo_snapshot(i, "REGION");
+                    let mut created = Vec::with_capacity(loops);
+                    for (region, body) in regions {
+                        let handle = self.add_region_model(region, body);
+                        if handle.is_null() {
+                            self.tabs[i].scene.rollback_new_entities(&created);
+                            self.discard_last_undo_entry(i);
+                            return Some(iced::Task::none());
+                        }
+                        created.push(handle);
+                    }
+                    if self.delete_objects != 0 {
+                        sources.sort_by_key(|handle| handle.value());
+                        sources.dedup();
+                        self.tabs[i].scene.erase_entities(&sources);
+                        self.refresh_properties();
+                    }
+                    self.tabs[i].dirty = true;
+                    if let Some(message) = unusable_message {
+                        self.command_line.push_output(message);
+                    }
+                    if stray_open > 0 {
+                        self.command_line.push_output(
+                            crate::tf!(
+                                "{count} open object(s) did not form a closed loop and were kept.",
+                                count = stray_open
+                            )
+                            .as_ref(),
+                        );
+                    }
+                    self.command_line.push_output(&loops_line);
+                    self.command_line.push_output(&regions_line);
+                }
+            }
+
+            // PYRAMID <radius> <height> [sides] keeps the direct numeric form.
+            // Each token is read as given: sides must be a whole number from 3 to
+            // the kernel bound. Anything else prints the usage line before any
+            // solid is built, rather than being truncated or clamped.
+            cmd if cmd.starts_with("PYRAMID ") || cmd.starts_with("PYR ") => {
+                let tokens: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+                let positive = |token: Option<&&str>| {
+                    token
+                        .and_then(|t| t.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                };
+                let max = kernel::brep::make::MAX_PYRAMID_SIDES;
+                let sides = match tokens.get(2) {
+                    None => Some(4),
+                    Some(token) => token
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| {
+                            v.is_finite() && v.fract() == 0.0 && (3.0..=(max as f64)).contains(v)
+                        })
+                        .map(|v| v as usize),
+                };
+                if let (Some(radius), Some(height), Some(sides)) =
+                    (positive(tokens.first()), positive(tokens.get(1)), sides)
+                {
+                    return Some(self.solid_pyramid(radius, height, sides));
+                }
+                self.command_line.push_info(
+                    crate::t!("Usage: PYRAMID <radius> <height> [sides]   (default 4 sides)")
+                        .as_ref(),
+                );
+            }
+
+            // SECTION [X|Y|Z] <value> — draw the cross-section outline of the solid.
+            "SECTION" => {
+                use crate::command::SelectThenKeywordCommand;
+                let has_sel = !self.tabs[i].scene.selected_entities().is_empty();
+                let c = SelectThenKeywordCommand::new(
+                    "SECTION",
+                    "SECTION  cutting-plane axis  [X / Y / Z]:",
+                    vec![
+                        ("X", "X", Some("SECTION  offset along X:")),
+                        ("Y", "Y", Some("SECTION  offset along Y:")),
+                        ("Z", "Z", Some("SECTION  offset along Z:")),
+                    ],
+                    has_sel,
+                );
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if cmd.starts_with("SECTION ") => {
+                let parts: Vec<String> = cmd
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|s| s.to_uppercase())
+                    .collect();
+                let (axis, val_idx) = match parts.first().map(String::as_str) {
+                    Some("X") => (0, 1),
+                    Some("Y") => (1, 1),
+                    Some("Z") => (2, 1),
+                    _ => (2, 0),
+                };
+                match parts.get(val_idx).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(v) => return Some(self.solid_section(axis, v)),
+                    None => self.command_line.push_info(
+                        crate::t!(
+                            "Usage: SECTION [X|Y|Z] <value>   (cross-sections the selected solid)"
+                        )
+                        .as_ref(),
+                    ),
+                }
+            }
+
+            "SECTIONPLANE" => {
+                use crate::modules::model::sectionplane_cmd::SectionPlaneCommand;
+                let (bounds, next_name) = {
+                    let scene = &mut self.tabs[i].scene;
+                    let solid_handles = scene
+                        .document
+                        .entities()
+                        .filter_map(|entity| {
+                            matches!(
+                                entity,
+                                codec::EntityType::Solid3D(_)
+                                    | codec::EntityType::Surface(_)
+                                    | codec::EntityType::Region(_)
+                                    | codec::EntityType::Body(_)
+                            )
+                            .then_some(entity.common().handle)
+                        })
+                        .collect::<Vec<_>>();
+                    scene.restore_solid_models(&solid_handles);
+                    let bounds = solid_handles
+                        .iter()
+                        .filter_map(|handle| scene.solid_models.get(handle))
+                        .filter_map(crate::scene::model::solid_model::extent)
+                        .fold(None::<(glam::DVec3, glam::DVec3)>, |bounds, (low, high)| {
+                            let low = glam::DVec3::from_array(low);
+                            let high = glam::DVec3::from_array(high);
+                            Some(match bounds {
+                                None => (low, high),
+                                Some((min, max)) => (min.min(low), max.max(high)),
+                            })
+                        });
+                    let next_name = scene
+                        .document
+                        .entities()
+                        .filter_map(|entity| {
+                            let codec::EntityType::Extended(extended) = entity else {
+                                return None;
+                            };
+                            let codec::entities::ExtendedEntityData::SectionObject(data) =
+                                &extended.data
+                            else {
+                                return None;
+                            };
+                            data.name
+                                .strip_prefix("Section Plane (")
+                                .and_then(|name| name.strip_suffix(')'))
+                                .and_then(|name| name.parse::<usize>().ok())
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    (bounds, next_name)
+                };
+                let command = SectionPlaneCommand::new(bounds, next_name);
+                self.command_line.push_info(&command.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(command));
+            }
+
+            // 3DALIGN <18 numbers> — align the selected solid by 3 source→3 dest points.
+            cmd if cmd == "3DALIGN"
+                || cmd == "ALIGN3D"
+                || cmd.starts_with("3DALIGN ")
+                || cmd.starts_with("ALIGN3D ") =>
+            {
+                let n: Vec<f64> = cmd
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|s| s.parse::<f64>().ok())
+                    .collect();
+                if n.len() >= 18 {
+                    let src = [[n[0], n[1], n[2]], [n[3], n[4], n[5]], [n[6], n[7], n[8]]];
+                    let dst = [
+                        [n[9], n[10], n[11]],
+                        [n[12], n[13], n[14]],
+                        [n[15], n[16], n[17]],
+                    ];
+                    return Some(self.solid_align3d(src, dst));
+                }
+                self.command_line.push_info(
+                    crate::t!("Usage: 3DALIGN <sx1 sy1 sz1 … sx3 sy3 sz3  dx1 dy1 dz1 … dx3 dy3 dz3>  (18 numbers: 3 source then 3 destination points)").as_ref(),
+                );
+            }
+
+            // 3DMIRROR [X|Y|Z] — add a mirror of the selected solid across a plane.
+            "3DMIRROR" | "MIRROR3D" => {
+                use crate::command::SelectThenKeywordCommand;
+                let has_sel = !self.tabs[i].scene.selected_entities().is_empty();
+                let c = SelectThenKeywordCommand::new(
+                    "3DMIRROR",
+                    "3DMIRROR  mirror plane  [X / Y / Z]:",
+                    vec![("X", "X", None), ("Y", "Y", None), ("Z", "Z", None)],
+                    has_sel,
+                );
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if cmd.starts_with("3DMIRROR ") || cmd.starts_with("MIRROR3D ") => {
+                let parts: Vec<String> = cmd
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|s| s.to_uppercase())
+                    .collect();
+                let axis = match parts.first().map(String::as_str) {
+                    Some("X") => 0,
+                    Some("Y") => 1,
+                    Some("Z") => 2,
+                    _ => {
+                        self.command_line.push_info(
+                            crate::t!("Usage: 3DMIRROR [X|Y|Z]   (mirrors the selected solid across that plane)").as_ref(),
+                        );
+                        return None;
+                    }
+                };
+                return Some(self.solid_mirror3d(axis));
+            }
+
+            // 3DROTATE [X|Y|Z] <angle> — rotate the selected solid about an axis.
+            // 3DROTATE — any objects about an axis through a base point.
+            "3DROTATE" | "ROTATE3D" => {
+                let handles: Vec<_> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                if handles.is_empty() {
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("3DROTATE");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                } else {
+                    use crate::modules::draw::modify::rotate::RotateCommand;
+                    let wires = self.tabs[i].scene.wire_models_for(&handles);
+                    let new_cmd = RotateCommand::new_3d(handles, wires);
+                    self.command_line.push_info(&new_cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+                }
+            }
+            cmd if cmd.starts_with("3DROTATE ") || cmd.starts_with("ROTATE3D ") => {
+                let parts: Vec<String> = cmd
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|s| s.to_uppercase())
+                    .collect();
+                // An axis token that is not X, Y or Z is refused with the usage
+                // line, never read as Z: `3DROTATE 45` must not turn about Z.
+                let axis = match parts.first().map(String::as_str) {
+                    Some("X") => Some(0),
+                    Some("Y") => Some(1),
+                    Some("Z") => Some(2),
+                    _ => None,
+                };
+                let angle: Option<f64> = parts.iter().find_map(|s| s.parse::<f64>().ok());
+                match (axis, angle) {
+                    (Some(axis), Some(a)) => return Some(self.solid_rotate3d(axis, a)),
+                    _ => self.command_line.push_info(
+                        crate::t!("Usage: 3DROTATE [X|Y|Z] <angle>   (rotates the selected solid)")
+                            .as_ref(),
+                    ),
+                }
+            }
+
+            "SLICE" | "SL" => {
+                use crate::modules::model::slice_cmd::SliceCommand;
+                let slice_targets = self.selected_edit_targets(i, |entity| {
+                    matches!(
+                        entity,
+                        codec::EntityType::Solid3D(_) | codec::EntityType::Surface(_)
+                    )
+                });
+                // Only locked solids were selected: the skip is reported and nothing starts.
+                if slice_targets
+                    .as_ref()
+                    .is_some_and(|handles| handles.is_empty())
+                {
+                    return Some(Task::none());
+                }
+                let (targets, centre, radius, view_normal) = {
+                    let scene = &mut self.tabs[i].scene;
+                    let mut targets = slice_targets.unwrap_or_default();
+                    scene.restore_solid_models(&targets);
+                    targets.retain(|handle| scene.solid_models.contains_key(handle));
+                    let bounds = targets
+                        .iter()
+                        .filter_map(|handle| {
+                            crate::scene::model::solid_model::extent(&scene.solid_models[handle])
+                        })
+                        .fold(None::<([f64; 3], [f64; 3])>, |bounds, (low, high)| {
+                            Some(match bounds {
+                                None => (low, high),
+                                Some((mut min, mut max)) => {
+                                    for axis in 0..3 {
+                                        min[axis] = min[axis].min(low[axis]);
+                                        max[axis] = max[axis].max(high[axis]);
+                                    }
+                                    (min, max)
+                                }
+                            })
+                        });
+                    let (centre, radius) =
+                        bounds.map_or((glam::DVec3::ZERO, 10.0), |(min, max)| {
+                            let min = glam::DVec3::from_array(min);
+                            let max = glam::DVec3::from_array(max);
+                            ((min + max) * 0.5, (max - min).length().max(2.0) * 0.65)
+                        });
+                    (targets, centre, radius, scene.active_gaze_dir().as_dvec3())
+                };
+                let c = SliceCommand::new(targets, view_normal, centre, radius);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if cmd.starts_with("SLICE ") || cmd.starts_with("SL ") => {
+                let parts: Vec<String> = cmd
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|s| s.to_uppercase())
+                    .collect();
+                let (axis, val_idx) = match parts.first().map(String::as_str) {
+                    Some("X") => (0, 1),
+                    Some("Y") => (1, 1),
+                    Some("Z") => (2, 1),
+                    _ => (2, 0), // default Z plane
+                };
+                let value: Option<f64> = parts.get(val_idx).and_then(|s| s.parse().ok());
+                let keep_low = !parts.iter().any(|s| s == "TOP");
+                match value {
+                    Some(v) => {
+                        let (origin, x, normal) = match axis {
+                            0 => ([v, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+                            1 => ([0.0, v, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                            _ => ([0.0, 0.0, v], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                        };
+                        let plane = kernel::space::Plane::orthonormal(origin, x, normal)
+                            .expect("fixed world axes define a plane");
+                        let side = glam::DVec3::from_array(origin)
+                            + glam::DVec3::from_array(normal) * if keep_low { -1.0 } else { 1.0 };
+                        return Some(self.slice_selected(plane, Some(side)));
+                    }
+                    None => self.command_line.push_info(
+                        crate::t!(
+                            "Usage: SLICE [X|Y|Z] <value> [TOP|BOTTOM]   (cuts the selected solid)"
+                        )
+                        .as_ref(),
+                    ),
+                }
+            }
+
+            // ── Annotate commands ──────────────────────────────────────────
+            "TEXT" => {
+                use crate::modules::annotate::text::TextCommand;
+                let (defaults, styles, annotation_multiplier) = {
+                    let scene = &self.tabs[i].scene;
+                    let annotation_multiplier = scene.creation_annotation_multiplier();
+                    let defaults =
+                        crate::scene::creation_style::current_text_defaults(&scene.document);
+                    let styles = scene.document.text_styles.iter().cloned().collect();
+                    (defaults, styles, annotation_multiplier)
+                };
+                let last = crate::modules::annotate::text::last_single_line_text(
+                    &self.tabs[i].scene.document,
+                );
+                let new_cmd = TextCommand::with_defaults(defaults, styles, annotation_multiplier)
+                    .with_last_text(last)
+                    .with_justification(
+                        self.tabs[i].text_justification.0,
+                        self.tabs[i].text_justification.1,
+                    );
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "DDEDIT" => {
+                use crate::modules::annotate::ddedit::DdeditCommand;
+                // A single text entity already selected opens its in-place
+                // editor directly; otherwise prompt for a pick.
+                let sel = self.tabs[i].scene.selected_entities();
+                let editable = (sel.len() == 1).then(|| sel[0].0).filter(|h| {
+                    self.tabs[i].scene.document.get_entity(*h).is_some_and(|e| {
+                        super::super::text_inline::read_text_field(e).is_some()
+                            || matches!(e, codec::EntityType::Leader(_))
+                    })
+                });
+                if let Some(h) = editable {
+                    return Some(self.begin_text_edit(h));
+                }
+                if sel.len() == 1 {
+                    self.command_line
+                        .push_error(crate::t!("DDEDIT: selected entity is not text.").as_ref());
+                } else {
+                    let cmd = DdeditCommand::new();
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                }
+            }
+
+            "MTEXT" => {
+                use crate::modules::annotate::mtext::MTextCommand;
+                let height = crate::scene::creation_style::current_text_defaults(
+                    &self.tabs[i].scene.document,
+                )
+                .height;
+                let style = self.tabs[i]
+                    .scene
+                    .document
+                    .header
+                    .current_text_style_name
+                    .clone();
+                let styles = self.tabs[i]
+                    .scene
+                    .document
+                    .text_styles
+                    .iter()
+                    .map(|style| style.name.clone())
+                    .collect();
+                let new_cmd = MTextCommand::with_defaults(height, style, styles);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "TEXTEDIT" | "TEDIT" => {
+                use crate::modules::annotate::textedit::TexteditCommand;
+                let mode_str = if self.texteditmode {
+                    "Single"
+                } else {
+                    "Multiple"
+                };
+                self.command_line
+                    .push_output(crate::tf!("Current settings: Edit mode = {}", mode_str).as_ref());
+                let new_cmd = TexteditCommand::new(self.texteditmode);
+                self.command_line.push_info(&new_cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+
+            "TEXTEDITMODE" => {
+                use crate::modules::annotate::textedit::TexteditmodeCommand;
+                let cmd = TexteditmodeCommand::new(self.texteditmode);
+                self.command_line.push_info(&cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(cmd));
+            }
+
+            _ => return None,
+        }
+        Some(self.finish_dispatch(cmd))
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use crate::app::test_outcome::{refused, succeeds};
+    use crate::app::OpenCADStudio;
+
+    #[test]
+    fn region_with_only_an_open_line_is_refused_and_changes_nothing() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,10"}"#);
+        let i = app.active_tab;
+        let line: Vec<_> = app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .map(|entity| entity.common().handle)
+            .collect();
+        assert_eq!(line.len(), 1);
+        app.tabs[i].scene.select_entities(&line);
+        let mut selected_before: Vec<_> = app.tabs[i].scene.selected.iter().copied().collect();
+        selected_before.sort_by_key(|handle| handle.value());
+        let undo_before = app.tabs[i].history.undo_stack.len();
+
+        refused(&mut app, "All open edges cannot be colinear.", |a| {
+            a.dispatch_command("REGION")
+        });
+
+        assert_eq!(app.tabs[i].scene.document.entities().count(), 1);
+        assert!(app.tabs[i].scene.document.get_entity(line[0]).is_some());
+        let mut selected_after: Vec<_> = app.tabs[i].scene.selected.iter().copied().collect();
+        selected_after.sort_by_key(|handle| handle.value());
+        assert_eq!(selected_after, selected_before);
+        assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before);
+        assert!(app.tabs[i].history.pending.is_none());
+    }
+
+    #[test]
+    fn region_respects_delobj_and_preserves_unconverted_sources() {
+        for delete_sources in [false, true] {
+            let mut app = OpenCADStudio::new_for_test();
+            app.automation_op(r#"{"op":"new"}"#);
+            app.automation_op(r#"{"op":"run","cmd":"CIRCLE 5,5 3"}"#);
+            app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,10"}"#);
+            let i = app.active_tab;
+            let sources: Vec<_> = app.tabs[i]
+                .scene
+                .document
+                .entities()
+                .map(|entity| {
+                    (
+                        entity.common().handle,
+                        matches!(entity, codec::EntityType::Circle(_)),
+                    )
+                })
+                .collect();
+            assert_eq!(sources.len(), 2);
+            let handles: Vec<_> = sources.iter().map(|(handle, _)| *handle).collect();
+            app.tabs[i].scene.select_entities(&handles);
+            app.delete_objects = i16::from(delete_sources);
+
+            succeeds(&mut app, |a| a.dispatch_command("REGION"));
+
+            for (handle, is_circle) in &sources {
+                assert_eq!(
+                    app.tabs[i].scene.document.get_entity(*handle).is_some(),
+                    !delete_sources || !is_circle,
+                );
+            }
+            let region_count = app.tabs[i]
+                .scene
+                .document
+                .entities()
+                .filter(|entity| matches!(entity, codec::EntityType::Region(_)))
+                .count();
+            assert_eq!(region_count, 1);
+
+            app.automation_op(r#"{"op":"undo"}"#);
+            for (handle, _) in &sources {
+                assert!(app.tabs[i].scene.document.get_entity(*handle).is_some());
+            }
+            assert_eq!(app.tabs[i].scene.document.entities().count(), 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pyramid_typed_form_tests {
+    use crate::app::test_outcome::succeeds;
+    use crate::app::OpenCADStudio;
+
+    fn solid_count(app: &OpenCADStudio) -> usize {
+        let i = app.active_tab;
+        app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .filter(|entity| matches!(entity, codec::EntityType::Solid3D(_)))
+            .count()
+    }
+
+    #[test]
+    fn pyramid_typed_form_accepts_whole_sides_from_three_to_the_bound_only() {
+        for (line, sides_ok) in [
+            ("PYRAMID 10 20 3", true),
+            ("PYRAMID 10 20 32", true),
+            ("PYRAMID 10 20", true),
+            ("PYRAMID 10 20 2", false),
+            ("PYRAMID 10 20 33", false),
+            ("PYRAMID 10 20 4.5", false),
+            ("PYRAMID 10 20 NaN", false),
+            ("PYRAMID 10 20 inf", false),
+            ("PYRAMID 10 20 1e300", false),
+            ("PYRAMID 10 20 100000000", false),
+            ("PYRAMID 10 20 five", false),
+        ] {
+            let mut app = OpenCADStudio::new_for_test();
+            app.automation_op(r#"{"op":"new"}"#);
+            let i = app.active_tab;
+            let undo_before = app.tabs[i].history.undo_stack.len();
+            succeeds(&mut app, |a| a.dispatch_command(line));
+            if sides_ok {
+                assert_eq!(solid_count(&app), 1, "{line} creates one pyramid");
+            } else {
+                assert_eq!(solid_count(&app), 0, "{line} creates no solid");
+                assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before, "{line} keeps undo");
+                let history = app.command_line.history_plain_text();
+                assert!(history.contains("Usage: PYRAMID"), "{line} prints the usage line");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod degenerate_constraint_tests {
+    use crate::app::OpenCADStudio;
+
+    /// Retaining a zero-length line's size used to hand the solver a NaN
+    /// Jacobian, and its SVD fallback never returned.
+    #[test]
+    fn equal_constraint_with_a_zero_length_line_returns() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 0,0 "}"#);
+        app.automation_op(r#"{"op":"run","cmd":"LINE 5,5 20,7 "}"#);
+        app.automation_op(r#"{"op":"select","type":"Line"}"#);
+        app.automation_op(r#"{"op":"run","cmd":"ECONSTRAINT"}"#);
+        let lines = app.automation_op(r#"{"op":"query","type":"Line","detail":"geometry"}"#);
+        assert_eq!(lines["ok"], true, "{lines}");
+    }
+}
+
+#[cfg(test)]
+mod ellipse_ribbon_tests {
+    use crate::app::test_outcome::succeeds;
+    use crate::app::{Message, OpenCADStudio};
+    use crate::modules::draw::draw::ellipse::{DROPDOWN_ID, DROPDOWN_ITEMS};
+
+    /// The ELLIPSE ribbon entries start their flows through the app's own
+    /// dispatch: ELLIPSE is axis-first, the Center entry starts at the centre
+    /// step, and the Arc entry starts the elliptical arc.
+    #[test]
+    fn ellipse_ribbon_entries_start_their_flows() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let prompt_of = |app: &OpenCADStudio| {
+            app.tabs[app.active_tab]
+                .active_cmd
+                .as_ref()
+                .map(|c| c.prompt())
+        };
+        let entries: Vec<&str> = DROPDOWN_ITEMS.iter().map(|(cmd, _, _)| *cmd).collect();
+        assert_eq!(entries, ["ELLIPSE", "ELLIPSE C", "ELLIPSE_ARC"]);
+        let select = |app: &mut OpenCADStudio, cmd: &'static str| {
+            let _ = app.update(Message::DropdownSelectItem {
+                dropdown_id: DROPDOWN_ID,
+                cmd,
+            });
+        };
+        select(&mut app, "ELLIPSE");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("ELLIPSE  Specify axis endpoint of ellipse or [Arc/Center]:")
+        );
+        select(&mut app, "ELLIPSE C");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("ELLIPSE  Specify center of ellipse:")
+        );
+        select(&mut app, "ELLIPSE_ARC");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("ELLIPSE ARC  Specify axis endpoint of elliptical arc or [Center]:")
+        );
+        select(&mut app, "ELLIPSE_AXIS");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("ELLIPSE (Axis)  Specify first endpoint of major axis:")
+        );
+    }
+
+    /// With isometric drafting on (the state ISODRAFT ON keeps), ELLIPSE offers
+    /// Isocircle, and a centre with diameter 10 commits the measured ellipse
+    /// (PA1-008). SNAP STYLE itself is refused by name, so the state is set here
+    /// through the message ISODRAFT sends.
+    #[test]
+    fn ellipse_offers_isocircle_when_isometric_drafting_is_on() {
+        use codec::types::Vector3;
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.update(Message::ToggleIsometricDrafting);
+        assert!(app.isometric_drafting);
+        succeeds(&mut app, |a| a.dispatch_command("ELLIPSE"));
+        let i = app.active_tab;
+        let prompt = |app: &OpenCADStudio| {
+            app.tabs[app.active_tab]
+                .active_cmd
+                .as_ref()
+                .map(|c| c.prompt())
+        };
+        assert_eq!(
+            prompt(&app).as_deref(),
+            Some("ELLIPSE  Specify axis endpoint of ellipse or [Arc/Center/Isocircle]:")
+        );
+        let _ = app.feed_active_cmd("ISOCIRCLE");
+        assert_eq!(
+            prompt(&app).as_deref(),
+            Some("ELLIPSE  Specify center of isocircle:")
+        );
+        succeeds(&mut app, |a| a.feed_command(crate::command::StepInput::Point(glam::DVec3::ZERO)));
+        assert_eq!(
+            prompt(&app).as_deref(),
+            Some("ELLIPSE  Specify radius of isocircle or [Diameter]:")
+        );
+        let _ = app.feed_active_cmd("D");
+        assert_eq!(
+            prompt(&app).as_deref(),
+            Some("ELLIPSE  Specify diameter of isocircle:")
+        );
+        let _ = app.feed_active_cmd("10");
+        assert!(app.tabs[i].active_cmd.is_none(), "the diameter commits the ellipse");
+        let ellipse = app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .find_map(|entity| match entity {
+                codec::EntityType::Ellipse(e) => Some(e.clone()),
+                _ => None,
+            })
+            .expect("the isocircle is in the drawing");
+        let expected = Vector3::new(3.06186, -5.30330, 0.0);
+        assert!((ellipse.major_axis - expected).length() < 1e-4, "{:?}", ellipse.major_axis);
+        assert!((ellipse.minor_axis_ratio - 0.577350).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod measure_and_blend_ribbon_tests {
+    use crate::app::test_outcome::succeeds;
+    use crate::app::{Message, OpenCADStudio};
+    use crate::command::StepInput;
+    use crate::modules::{RibbonItem, CadModule};
+    use codec::entities::Circle;
+    use codec::types::Vector3;
+    use codec::EntityType;
+    use glam::DVec3;
+
+    /// The entries of dropdown `dropdown_id` in the Draw tab group `group`.
+    fn draw_group_dropdown(group: &str, dropdown_id: &str) -> Vec<(&'static str, &'static str)> {
+        let module = crate::modules::draw::DrawModule;
+        for g in module.ribbon_groups() {
+            if g.title != group {
+                continue;
+            }
+            for item in &g.tools {
+                match item {
+                    RibbonItem::LargeDropdown { id, items, .. }
+                    | RibbonItem::Dropdown { id, items, .. }
+                        if *id == dropdown_id =>
+                    {
+                        return items.iter().map(|(cmd, label, _)| (*cmd, *label)).collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("ribbon group {group} has no dropdown {dropdown_id}");
+    }
+
+    fn prompt_of(app: &OpenCADStudio) -> Option<String> {
+        app.tabs[app.active_tab].active_cmd.as_ref().map(|c| c.prompt())
+    }
+
+    fn name_of(app: &OpenCADStudio) -> Option<&'static str> {
+        app.tabs[app.active_tab].active_cmd.as_ref().map(|c| c.name())
+    }
+
+    fn click_entry(app: &mut OpenCADStudio, dropdown_id: &'static str, cmd: &'static str) {
+        let _ = app.update(Message::DropdownSelectItem { dropdown_id, cmd });
+    }
+
+    /// The Measure dropdown lists Distance, Radius, Angle and Area with
+    /// distinct labels, and each entry starts its own command. Radius and
+    /// Angle open straight into their mode's prompt, not the option menu.
+    #[test]
+    fn measure_dropdown_entries_start_their_modes() {
+        let dropdown_id = "MEASURE_MENU";
+        let entries = draw_group_dropdown("Utilities", dropdown_id);
+        assert_eq!(
+            entries,
+            [
+                ("DIST", "Distance"),
+                ("MEASUREGEOM_RADIUS", "Radius"),
+                ("MEASUREGEOM_ANGLE", "Angle"),
+                ("AREA", "Area"),
+            ]
+        );
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+
+        click_entry(&mut app, dropdown_id, "DIST");
+        assert_eq!(name_of(&app), Some("DIST"));
+        assert_eq!(prompt_of(&app).as_deref(), Some("DIST  Specify first point:"));
+
+        click_entry(&mut app, dropdown_id, "MEASUREGEOM_RADIUS");
+        assert_eq!(name_of(&app), Some("MEASUREGEOM"));
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("MEASUREGEOM  Select arc or circle:")
+        );
+
+        click_entry(&mut app, dropdown_id, "MEASUREGEOM_ANGLE");
+        assert_eq!(name_of(&app), Some("MEASUREGEOM"));
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("MEASUREGEOM  Specify vertex point:")
+        );
+
+        click_entry(&mut app, dropdown_id, "AREA");
+        assert_eq!(name_of(&app), Some("AREA"));
+    }
+
+    /// Radius from the ribbon, one pick at a time: the pointer picks a circle
+    /// of known radius and the readout is that radius exactly.
+    #[test]
+    fn measure_radius_from_the_ribbon_reads_a_picked_circle() {
+        let dropdown_id = "MEASURE_MENU";
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut circle = Circle::new();
+        circle.center = Vector3::new(0.0, 0.0, 0.0);
+        circle.radius = 25.0;
+        let handle = app.tabs[i].scene.add_entity(EntityType::Circle(circle));
+
+        click_entry(&mut app, dropdown_id, "MEASUREGEOM_RADIUS");
+        succeeds(&mut app, |a| a.feed_command(StepInput::EntityPick(handle, DVec3::new(25.0, 0.0, 0.0))));
+
+        let text = app.command_line.history_plain_text();
+        assert!(text.contains("Radius = 25"), "{text}");
+        assert!(text.contains("Diameter = 50"), "{text}");
+        // As AutoCAD, the option prompt comes back after the reading; eXit ends it.
+        assert!(app.tabs[i].active_cmd.is_some());
+        let _ = app.feed_active_cmd("X");
+        assert!(app.tabs[i].active_cmd.is_none());
+    }
+
+    /// Angle from the ribbon, one typed point at a time: the angle at the
+    /// origin between the x axis and the y axis is a right angle.
+    #[test]
+    fn measure_angle_from_the_ribbon_reads_the_typed_points() {
+        let dropdown_id = "MEASURE_MENU";
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        click_entry(&mut app, dropdown_id, "MEASUREGEOM_ANGLE");
+
+        let _ = app.feed_active_cmd("0,0");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("MEASUREGEOM  Specify first ray point:")
+        );
+        let _ = app.feed_active_cmd("10,0");
+        assert_eq!(
+            prompt_of(&app).as_deref(),
+            Some("MEASUREGEOM  Specify second ray point:")
+        );
+        let _ = app.feed_active_cmd("0,10");
+
+        let text = app.command_line.history_plain_text();
+        assert!(text.contains("Angle = 90"), "{text}");
+        // As AutoCAD, the option prompt comes back after the reading; eXit ends it.
+        assert!(app.tabs[app.active_tab].active_cmd.is_some());
+        let _ = app.feed_active_cmd("X");
+        assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    }
+
+    /// The Modify tab's Fillet dropdown offers Fillet, Chamfer and Blend
+    /// Curves, and the Blend entry starts the BLEND command.
+    #[test]
+    fn fillet_dropdown_offers_blend_curves_which_starts_blend() {
+        let dropdown_id = crate::modules::draw::modify::fillet::DROPDOWN_ID;
+        let entries = draw_group_dropdown("Modify", dropdown_id);
+        assert_eq!(
+            entries,
+            [
+                ("FILLET", "Fillet"),
+                ("CHAMFER", "Chamfer"),
+                ("BLEND", "Blend Curves"),
+            ]
+        );
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        click_entry(&mut app, dropdown_id, "BLEND");
+        assert_eq!(name_of(&app), Some("BLEND"));
+    }
+}
+
+impl OpenCADStudio {
+    /// The one erase body behind the Delete key and the ERASE command (CD1-015).
+    /// A selected constraint glyph is deleted instead of the objects, since the two
+    /// selections are exclusive. Otherwise the unlocked selected objects are erased
+    /// as one ERASE. Returns false when nothing was there to erase, so ERASE can
+    /// ask for a selection; Delete ignores the result.
+    pub(in crate::app) fn erase_selection(&mut self, i: usize) -> bool {
+        // A selected constraint-glyph pill takes Delete before entity erase.
+        if let Some(id) = self.tabs[i].scene.selected_constraint {
+            self.delete_parametric_constraint(id);
+            return true;
+        }
+        let mut handles: Vec<_> = self.tabs[i]
+            .scene
+            .selected_entities()
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        self.retain_unlocked_targets(i, &mut handles);
+        if handles.is_empty() {
+            return false;
+        }
+        self.erase_objects(i, &handles);
+        true
+    }
+
+    /// Erases `handles` from tab `i` as one ERASE: its undo step, the OOPS stash
+    /// and the count line. Both routes reach it through `erase_selection`, so the
+    /// two cannot drift (CD1-015). An empty list erases nothing.
+    pub(in crate::app) fn erase_objects(&mut self, i: usize, handles: &[codec::Handle]) {
+        if handles.is_empty() {
+            return;
+        }
+        let n = handles.len();
+        let mut handles = handles.to_vec();
+        for object in handles.clone() {
+            if matches!(crate::structural::StructRecord::read(&self.tabs[i].scene.document, object),
+                Ok(Some(crate::structural::StructRecord::Object(_))))
+            {
+                for piece in crate::modules::structure::column::pieces_of(&self.tabs[i].scene, object) {
+                    if !handles.contains(&piece) {
+                        handles.push(piece);
+                    }
+                }
+            }
+        }
+        // Erase is delta-safe unless a target is in a group (group cleanup
+        // rewrites document.objects).
+        let delta_safe = self.delta_erase_safe(i, &handles);
+        let pending = self.begin_undo(i, "ERASE", n, delta_safe);
+        // Stash the erased entities so OOPS can restore them in this drawing.
+        let erased: Vec<_> = handles
+            .iter()
+            .filter_map(|h| self.tabs[i].scene.document.get_entity_arc(*h))
+            .collect();
+        self.tabs[i].oops_cache = erased;
+        // The groups the erase takes members out of are read in the same object
+        // pass that erases them, so ERASE makes one pass over the object table (PF1-006).
+        self.tabs[i].oops_groups = self.tabs[i].scene.erase_objects_with_pieces_returning_groups(&handles);
+        self.tabs[i].dirty = true;
+        self.refresh_properties();
+        self.command_line
+            .push_output(crate::tf!("{n} object(s) erased.", n = n).as_ref());
+        if let Some(pd) = pending {
+            self.commit_erase_undo(i, pd);
+        }
+    }
+
+    /// HATCH and GRADIENT start the same command: the boundaries of the plane the UCS
+    /// gives, the drawing's remembered gap, island style and appearance. GRADIENT starts
+    /// it with the gradient fill and its own prompt.
+    fn start_hatch_command(&mut self, i: usize, gradient: bool) {
+        self.start_hatch_command_with(i, gradient, None);
+    }
+
+    /// HATCH (or GRADIENT), taking its pattern, layer and other appearance from
+    /// `settings` when given (a tool palette's hatch tool), else from the
+    /// drawing's remembered settings.
+    pub(crate) fn start_hatch_command_with(
+        &mut self,
+        i: usize,
+        gradient: bool,
+        settings: Option<crate::modules::draw::draw::hatch::HatchRemembered>,
+    ) {
+        use crate::modules::draw::draw::hatch::HatchCommand;
+        let working_plane = if self.tabs[i].editing_model_space() {
+            self.tabs[i].ucs_xform().working_plane()
+        } else {
+            crate::command::WorkingPlane::default()
+        };
+        let normal = working_plane.z.normalize_or(glam::DVec3::Z);
+        let elevation = working_plane.origin.dot(normal);
+        let storage = crate::entities::curve::ocs_plane(
+            codec::types::Vector3::new(normal.x, normal.y, normal.z),
+            elevation,
+        );
+        let plane = crate::command::WorkingPlane::new(
+            glam::DVec3::from_array(storage.origin),
+            glam::DVec3::from_array(storage.x_axis),
+            glam::DVec3::from_array(storage.y_axis),
+        );
+        let gap = self.tabs[i].scene.document.hatch_gap_tolerance();
+        let boundary_sources = match self.tabs[i].scene.boundary_sources_on_plane(plane, 1.0e-6) {
+            Ok(sources) => sources,
+            Err(limit) => {
+                self.command_line
+                    .push_error(&crate::scene::chord_limit_message("HATCH", &limit));
+                return;
+            }
+        };
+        let outlines = crate::scene::boundary_faces(&boundary_sources, gap);
+        let selected = self.tabs[i]
+            .scene
+            .selected_entities()
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .collect::<Vec<_>>();
+        let inherited = selected.iter().find_map(|handle| {
+            crate::modules::draw::draw::hatch::inherit_source_of(
+                &self.tabs[i].scene,
+                *handle,
+            )
+            .map(|source| {
+                crate::modules::draw::draw::hatch::HatchInheritSource {
+                    layer: None,
+                    ..source
+                }
+            })
+        });
+        let island_style = crate::modules::draw::draw::hatch::remembered_island_style(
+            &self.tabs[i].scene.document,
+        );
+        let remembered = settings.unwrap_or_else(|| {
+            crate::modules::draw::draw::hatch::remembered_appearance(&self.tabs[i].scene.document)
+        });
+        let layer_names: Vec<String> = self.tabs[i]
+            .scene
+            .document
+            .layers
+            .iter()
+            .map(|layer| layer.name.clone())
+            .collect();
+        // The custom .pat files are read again at each HATCH, so an edited file is current;
+        // a broken one is named on the command line.
+        crate::scene::model::hatch_patterns::reload_custom();
+        for error in &crate::scene::model::hatch_patterns::custom_catalog().errors {
+            self.command_line.push_error(&error.describe());
+        }
+        let new_cmd =
+            HatchCommand::new(outlines, boundary_sources, selected, inherited, plane)
+                .with_origin(
+                    self.tabs[i]
+                        .hatch_session_origin
+                        .unwrap_or_else(|| self.tabs[i].scene.document.hatch_origin()),
+                )
+                .with_gap_tolerance(gap)
+                .with_island_style(island_style)
+                .with_remembered(remembered)
+                .with_current(
+                    self.tabs[i].scene.document.header.current_entity_color.clone(),
+                    self.tabs[i].active_layer.clone(),
+                    self.tabs[i].scene.document.current_entity_transparency(),
+                    layer_names,
+                );
+        let new_cmd = if gradient { new_cmd.as_gradient() } else { new_cmd };
+        self.command_line.push_info(&new_cmd.prompt());
+        self.tabs[i].active_cmd = Some(Box::new(new_cmd));
+        self.refresh_area_preview(i);
+    }
+}
+
+#[cfg(test)]
+mod draw_extras_ribbon_tests {
+    use crate::app::{Message, OpenCADStudio};
+    use crate::modules::{CadModule, RibbonItem};
+    use codec::entities::Line;
+    use codec::types::Vector3;
+    use codec::EntityType;
+
+    /// The command ids of dropdown `dropdown_id` in the tab group `group`.
+    fn group_dropdown(group: &str, dropdown_id: &str) -> Vec<&'static str> {
+        let module = crate::modules::draw::DrawModule;
+        for g in module.ribbon_groups() {
+            if g.title != group {
+                continue;
+            }
+            for item in &g.tools {
+                match item {
+                    RibbonItem::LargeDropdown { id, items, .. }
+                    | RibbonItem::Dropdown { id, items, .. }
+                        if *id == dropdown_id =>
+                    {
+                        return items.iter().map(|(cmd, _, _)| *cmd).collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("ribbon group {group} has no dropdown {dropdown_id}");
+    }
+
+    fn click_entry(app: &mut OpenCADStudio, dropdown_id: &'static str, cmd: &'static str) {
+        let _ = app.update(Message::DropdownSelectItem { dropdown_id, cmd });
+    }
+
+    fn name_of(app: &OpenCADStudio) -> Option<&'static str> {
+        app.tabs[app.active_tab].active_cmd.as_ref().map(|c| c.name())
+    }
+
+    /// Revision Cloud, Wipeout, Multiline and Sketch sit in the Draw slide-out,
+    /// the panel opened from the Draw title. They were a dropdown on the Draw
+    /// tab before, which is gone.
+    #[test]
+    fn draw_slide_out_offers_revcloud_wipeout_multiline_and_sketch() {
+        let module = crate::modules::draw::DrawModule;
+        let draw = module
+            .ribbon_groups()
+            .iter()
+            .find(|g| g.title == "Draw")
+            .expect("the Home tab has a Draw panel");
+        let commands: Vec<String> = crate::ui::ribbon::locate::group_entries(draw)
+            .into_iter()
+            .filter_map(|(_, command)| command.map(str::to_string))
+            .collect();
+        for command in ["REVCLOUD", "WIPEOUT", "MLINE", "SKETCH"] {
+            assert!(
+                commands.iter().any(|c| c.as_str() == command),
+                "{command} is not in the Draw slide-out: {commands:?}"
+            );
+        }
+    }
+
+    /// The Clipboard copy dropdown lists Copy and Copy with Base Point beside
+    /// the Paste menu (which carries Paste to Original Coordinates, Paste as Block
+    /// and Paste Special).
+    #[test]
+    fn clipboard_copy_dropdown_offers_copy_and_copy_with_base_point() {
+        assert_eq!(group_dropdown("Clipboard", "COPY_MENU"), ["COPYCLIP", "COPYBASE"]);
+        assert_eq!(
+            group_dropdown("Clipboard", "PASTE_MENU"),
+            ["PASTECLIP", "PASTEORIG", "PASTEBLOCK", "PASTESPEC"]
+        );
+    }
+
+    /// A Home button sent the way a click sends it: `RibbonToolClick` with the
+    /// button's own command event.
+    fn click_button(app: &mut OpenCADStudio, tool_id: &str) -> iced::Task<Message> {
+        let event = crate::modules::registry::click_event(tool_id);
+        app.update(Message::RibbonToolClick {
+            tool_id: tool_id.to_string(),
+            event,
+        })
+    }
+
+    /// A new drawing with one line in its current space; returns the app and
+    /// the line's handle.
+    fn fresh_drawing_with_a_line() -> (OpenCADStudio, codec::Handle) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut line = Line::new();
+        line.start = Vector3::new(0.0, 0.0, 0.0);
+        line.end = Vector3::new(10.0, 0.0, 0.0);
+        let handle = app.tabs[i].scene.add_entity(EntityType::Line(line));
+        (app, handle)
+    }
+
+    /// Select All selects every visible object, and the click reports how many.
+    #[test]
+    fn select_all_button_selects_the_visible_objects() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        crate::app::test_outcome::succeeds(&mut app, |a| click_button(a, "SELECTALL"));
+        let text = app.command_line.history_plain_text();
+        assert!(text.contains("SELECTALL: 1 object(s) selected."), "{text}");
+    }
+
+    /// ID asks for a point, which is the ID command's first prompt.
+    #[test]
+    fn id_point_button_starts_the_id_command() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        crate::app::test_outcome::succeeds(&mut app, |a| click_button(a, "ID"));
+        assert_eq!(name_of(&app), Some("ID"));
+    }
+
+    /// Quick Select opens its dialog: the click's task is the open message.
+    #[test]
+    fn quick_select_button_opens_the_quick_select_dialog() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        let task = click_button(&mut app, "QSELECT");
+        app.drive_headless_task(task).expect("the dialog opens");
+        assert!(app.qselect.is_some(), "Quick Select did not open");
+    }
+
+    /// LIST with nothing selected asks for the objects, as AutoCAD does; with a
+    /// selection it reports the object.
+    #[test]
+    fn list_button_asks_for_objects_then_reports_the_selection() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        crate::app::test_outcome::succeeds(&mut app, |a| click_button(a, "LIST"));
+        // The object prompt runs as the select-objects command, under LIST's prompt.
+        let prompt = app.tabs[app.active_tab]
+            .active_cmd
+            .as_ref()
+            .map(|c| c.prompt());
+        assert!(
+            prompt.as_deref().is_some_and(|p| p.starts_with("LIST")),
+            "{prompt:?}"
+        );
+
+        let (mut app, handle) = fresh_drawing_with_a_line();
+        let i = app.active_tab;
+        app.tabs[i].scene.select_entity(handle, false);
+        crate::app::test_outcome::succeeds(&mut app, |a| click_button(a, "LIST"));
+        let text = app.command_line.history_plain_text();
+        assert!(text.contains("LINE"), "{text}");
+    }
+
+    /// Table, in the Annotation panel, opens the Insert Table dialog that the
+    /// TABLE command opens.
+    #[test]
+    fn table_button_opens_the_insert_table_dialog() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        crate::app::test_outcome::succeeds(&mut app, |a| click_button(a, "TABLE"));
+        assert_eq!(
+            app.active_modal,
+            Some(crate::app::ModalKind::InsertTable),
+            "TABLE did not open the Insert Table dialog"
+        );
+    }
+
+    /// OVERKILL is listed in the Modify slide-out, which sends its panel id.
+    #[test]
+    fn modify_slide_out_overkill_starts_the_overkill_command() {
+        let (mut app, _) = fresh_drawing_with_a_line();
+        crate::app::test_outcome::succeeds(&mut app, |a| {
+            a.update(Message::DropdownSelectItem {
+                dropdown_id: "modify_extension",
+                cmd: "OVERKILL",
+            })
+        });
+        assert_eq!(name_of(&app), Some("OVERKILL"));
+    }
+
+    /// Each new ribbon entry starts its own command, through the same
+    /// dropdown selection a click sends.
+    #[test]
+    fn new_ribbon_entries_start_their_commands() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+
+        // The Draw slide-out sends its own panel id with each tool it lists.
+        click_entry(&mut app, "draw_extension", "REVCLOUD");
+        assert_eq!(name_of(&app), Some("REVCLOUD"));
+        click_entry(&mut app, "draw_extension", "WIPEOUT");
+        assert_eq!(name_of(&app), Some("WIPEOUT"));
+        click_entry(&mut app, "draw_extension", "MLINE");
+        assert_eq!(name_of(&app), Some("MLINE"));
+        click_entry(&mut app, "draw_extension", "SKETCH");
+        assert_eq!(name_of(&app), Some("SKETCH"));
+
+        // COPYBASE with a selection goes straight to the base-point prompt.
+        let mut line = Line::new();
+        line.start = Vector3::new(0.0, 0.0, 0.0);
+        line.end = Vector3::new(10.0, 0.0, 0.0);
+        let handle = app.tabs[i].scene.add_entity(EntityType::Line(line));
+        app.tabs[i].scene.select_entity(handle, false);
+        click_entry(&mut app, "COPY_MENU", "COPYBASE");
+        assert_eq!(name_of(&app), Some("COPYBASE"));
+        let prompt = app.tabs[i].active_cmd.as_ref().map(|c| c.prompt());
+        assert_eq!(prompt.as_deref(), Some("COPYBASE  Specify base point:"));
+    }
+}
+
+#[cfg(test)]
+mod dimcenter_dimstyle_tests {
+    use crate::app::test_outcome::succeeds;
+    use crate::app::OpenCADStudio;
+    use crate::command::StepInput;
+    use codec::entities::{Circle, Line};
+    use codec::tables::DimStyle;
+    use codec::types::Vector3;
+    use codec::EntityType;
+    use glam::DVec3;
+
+    fn line_count(app: &OpenCADStudio) -> usize {
+        app.tabs[app.active_tab]
+            .scene
+            .document
+            .entities()
+            .filter(|entity| matches!(entity, EntityType::Line(_)))
+            .count()
+    }
+
+    /// DIMCENTER reads DIMCEN from the drawing's current dimstyle: the same
+    /// circle gives the centre cross of that style's size, through the command.
+    #[test]
+    fn dimcenter_draws_the_marks_of_the_current_dimstyle() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut style = DimStyle::new("Centre");
+        style.dimcen = -2.5;
+        app.tabs[i].scene.document.dim_styles.add(style).unwrap();
+        app.tabs[i].scene.document.header.current_dimstyle_name = "Centre".into();
+        let mut circle = Circle::new();
+        circle.center = Vector3::new(100.0, 0.0, 0.0);
+        circle.radius = 10.0;
+        let handle = app.tabs[i].scene.add_entity(EntityType::Circle(circle));
+        let lines_before = line_count(&app);
+
+        succeeds(&mut app, |a| a.dispatch_command("DIMCENTER"));
+        succeeds(&mut app, |a| a.feed_command(StepInput::EntityPick(handle, DVec3::new(110.0, 0.0, 0.0))));
+
+        assert_eq!(
+            line_count(&app) - lines_before,
+            6,
+            "mark plus four centre lines"
+        );
+        // The four centre lines run from 5.0 to 12.5 from the centre: 7.5 long.
+        let centre_lines = app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .filter(|entity| match entity {
+                EntityType::Line(Line { start, end, .. }) => {
+                    ((end.x - start.x).powi(2) + (end.y - start.y).powi(2)).sqrt() > 7.0
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(centre_lines, 4);
+    }
+
+    /// Through the command: DIMCEN 2.5 at DIMSCALE 2 on a circle of radius 10 at
+    /// the origin draws the AutoCAD 2027 cross, LINE (-5,0)-(5,0) and LINE
+    /// (0,-5)-(0,5).
+    #[test]
+    fn dimcenter_multiplies_dimcen_by_dimscale() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut style = DimStyle::new("Scaled");
+        style.dimcen = 2.5;
+        style.dimscale = 2.0;
+        app.tabs[i].scene.document.dim_styles.add(style).unwrap();
+        app.tabs[i].scene.document.header.current_dimstyle_name = "Scaled".into();
+        let mut circle = Circle::new();
+        circle.center = Vector3::new(0.0, 0.0, 0.0);
+        circle.radius = 10.0;
+        let handle = app.tabs[i].scene.add_entity(EntityType::Circle(circle));
+        let lines_before = line_count(&app);
+
+        succeeds(&mut app, |a| a.dispatch_command("DIMCENTER"));
+        succeeds(&mut app, |a| a.feed_command(StepInput::EntityPick(handle, DVec3::new(10.0, 0.0, 0.0))));
+
+        assert_eq!(line_count(&app) - lines_before, 2, "the cross is two lines");
+        let lines: Vec<((f64, f64), (f64, f64))> = app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Line(Line { start, end, .. }) => {
+                    Some(((start.x, start.y), (end.x, end.y)))
+                }
+                _ => None,
+            })
+            .collect();
+        let same = |a: (f64, f64), b: (f64, f64)| {
+            (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+        };
+        for (p, q) in [((-5.0, 0.0), (5.0, 0.0)), ((0.0, -5.0), (0.0, 5.0))] {
+            assert!(
+                lines.iter().any(|(s, e)| {
+                    (same(*s, p) && same(*e, q)) || (same(*s, q) && same(*e, p))
+                }),
+                "no line {p:?}-{q:?} among {lines:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod erase_route_tests {
+    use crate::app::test_outcome::succeeds;
+    use crate::app::{Message, OpenCADStudio};
+    use crate::command::CmdResult;
+    use crate::scene::parametric_constraints::{ConstraintKind, ParametricRef, ParametricScope};
+    use codec::entities::Line;
+    use codec::types::Vector3;
+    use codec::{EntityType, Handle};
+
+    /// A drawing with one line and a horizontal constraint on it, and the glyph of
+    /// that constraint selected: the state Delete and ERASE both meet (CD1-015).
+    fn selected_constraint_glyph() -> (OpenCADStudio, usize, Handle) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let line = app.tabs[i]
+            .scene
+            .add_entity(EntityType::Line(Line::from_points(
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(10.0, 3.0, 0.0),
+            )));
+        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+            kind: ConstraintKind::Horizontal,
+            refs: vec![ParametricRef::whole(line)],
+            driving_param: None,
+            label: "Horizontal constraint",
+        });
+        let id = app.tabs[i]
+            .scene
+            .parametric_constraint_set(ParametricScope::ModelSpace)
+            .expect("constraint set")
+            .constraints[0]
+            .id;
+        app.tabs[i].scene.selected_constraint = Some(id);
+        (app, i, line)
+    }
+
+    fn constraint_count(app: &OpenCADStudio, i: usize) -> usize {
+        app.tabs[i]
+            .scene
+            .parametric_constraint_set(ParametricScope::ModelSpace)
+            .map_or(0, |set| set.constraints.len())
+    }
+
+    /// Delete takes a selected constraint glyph and leaves the objects alone.
+    #[test]
+    fn delete_with_a_selected_constraint_glyph_deletes_the_constraint() {
+        let (mut app, i, line) = selected_constraint_glyph();
+        let _ = app.update(Message::DeleteSelected);
+        assert_eq!(
+            constraint_count(&app, i),
+            0,
+            "the glyph's constraint is deleted"
+        );
+        assert!(
+            app.tabs[i].scene.document.get_entity(line).is_some(),
+            "the line stays"
+        );
+        assert_eq!(app.tabs[i].scene.selected_constraint, None);
+    }
+
+    /// ERASE takes a selected constraint glyph the same way, and asks for no selection.
+    #[test]
+    fn erase_with_a_selected_constraint_glyph_deletes_the_constraint() {
+        let (mut app, i, line) = selected_constraint_glyph();
+        succeeds(&mut app, |a| a.dispatch_command("ERASE"));
+        assert_eq!(
+            constraint_count(&app, i),
+            0,
+            "the glyph's constraint is deleted"
+        );
+        assert!(
+            app.tabs[i].scene.document.get_entity(line).is_some(),
+            "the line stays"
+        );
+        assert!(
+            app.tabs[i].active_cmd.is_none(),
+            "ERASE does not ask for a selection"
+        );
+    }
+}

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AcadR26Dir Condition="'$(AcadR26Dir)' == ''">$(ProgramFiles)\Autodesk\AutoCAD 2027</AcadR26Dir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="accoremgd"><HintPath>$(AcadR26Dir)\accoremgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="acdbmgd"><HintPath>$(AcadR26Dir)\acdbmgd.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

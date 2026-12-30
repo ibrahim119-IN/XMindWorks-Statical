@@ -1,0 +1,199 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product
+    Id='*'
+    Name='TYREX CAD 2027'
+    UpgradeCode='bd6bceab-6c7a-4ce2-a62d-6ef06a92f8b1'
+    Manufacturer='TYREX CAD'
+    Language='1033'
+    Codepage='1252'
+    Version='$(var.Version)'>
+
+    <Package
+      Id='*'
+      Keywords='!(loc.Installer)'
+      Description='!(loc.InstallerDescription)'
+      Manufacturer='TYREX CAD'
+      InstallerVersion='450'
+      Languages='1033'
+      Compressed='yes'
+      InstallScope='perMachine'
+      SummaryCodepage='1252' />
+
+    <MajorUpgrade
+      Schedule='afterInstallInitialize'
+      DowngradeErrorMessage='!(loc.DowngradeError)' />
+
+    <Media Id='1' Cabinet='product.cab' EmbedCab='yes' />
+
+    <Icon Id='AppIcon.ico' SourceFile='$(var.Icon)' />
+    <Property Id='ARPPRODUCTICON' Value='AppIcon.ico' />
+    <Property Id='ARPCONTACT' Value='TYREX CAD' />
+    <Property Id='ARPCOMMENTS' Value='!(loc.ApplicationDescription)' />
+    <Property Id='ARPNOREPAIR' Value='1' />
+
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder'>
+        <Directory Id='APPLICATIONROOTDIRECTORY' Name='TYREX CAD'>
+
+          <Component Id='MainExecutable' Guid='9d73c8a4-570c-4930-8861-907573cf208d' Win64='yes'>
+            <File
+              Id='OpenCADStudioEXE'
+              Name='TYREXCAD.exe'
+              DiskId='1'
+              Source='$(var.Source)'
+              KeyPath='yes'>
+              <Shortcut
+                Id='StartMenuShortcut'
+                Directory='ProgramMenuDir'
+                Name='TYREX CAD 2027'
+                Description='!(loc.Launch)'
+                WorkingDirectory='APPLICATIONROOTDIRECTORY'
+                Icon='AppIcon.ico'
+                IconIndex='0'
+                Advertise='yes' />
+            </File>
+            <File Id='DwgIco' Name='dwg.ico' DiskId='1' Source='packaging\windows\dwg.ico' />
+            <File Id='DxfIco' Name='dxf.ico' DiskId='1' Source='packaging\windows\dxf.ico' />
+            <File
+              Id='DwgThumbDll'
+              Name='dwg_thumbnailer_win.dll'
+              DiskId='1'
+              Source='target\release\dwg_thumbnailer_win.dll' />
+            <ProgId
+              Id='OpenCADStudio.DWG'
+              Description='!(loc.DwgDrawing)'
+              Icon='DwgIco'
+              IconIndex='0'>
+              <Extension Id='dwg' ContentType='image/vnd.dwg'>
+                <Verb Id='open' Command='!(loc.Open)' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
+              </Extension>
+            </ProgId>
+
+            <ProgId
+              Id='OpenCADStudio.DXF'
+              Description='!(loc.DxfDrawing)'
+              Icon='DxfIco'
+              IconIndex='0'>
+              <Extension Id='dxf' ContentType='image/vnd.dxf'>
+                <Verb Id='open' Command='!(loc.Open)' TargetFile='OpenCADStudioEXE' Argument='"%1"' />
+              </Extension>
+            </ProgId>
+          </Component>
+          <Component Id='DefaultPrograms' Guid='e282437e-1db8-48d1-8245-8954b1917a1e' Win64='yes'>
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\Applications\TYREXCAD.exe\DefaultIcon'
+              Type='string'
+              Value='[APPLICATIONROOTDIRECTORY]TYREXCAD.exe,0'
+              KeyPath='yes' />
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\Applications\TYREXCAD.exe'
+              Name='FriendlyAppName'
+              Type='string'
+              Value='TYREX CAD 2027' />
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\Applications\TYREXCAD.exe\shell\open\command'
+              Type='string'
+              Value='"[APPLICATIONROOTDIRECTORY]TYREXCAD.exe" "%1"' />
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\Applications\TYREXCAD.exe\SupportedTypes'
+              Name='.dwg'
+              Type='string'
+              Value='' />
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\Applications\TYREXCAD.exe\SupportedTypes'
+              Name='.dxf'
+              Type='string'
+              Value='' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\Open CAD Studio\Capabilities'
+              Name='ApplicationName'
+              Type='string'
+              Value='TYREX CAD 2027' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\Open CAD Studio\Capabilities'
+              Name='ApplicationDescription'
+              Type='string'
+              Value='!(loc.ApplicationDescription)' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\Open CAD Studio\Capabilities\FileAssociations'
+              Name='.dwg'
+              Type='string'
+              Value='OpenCADStudio.DWG' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\Open CAD Studio\Capabilities\FileAssociations'
+              Name='.dxf'
+              Type='string'
+              Value='OpenCADStudio.DXF' />
+            <RegistryValue
+              Root='HKLM'
+              Key='Software\RegisteredApplications'
+              Name='Open CAD Studio'
+              Type='string'
+              Value='Software\Open CAD Studio\Capabilities' />
+          </Component>
+
+        </Directory>
+      </Directory>
+
+      <Directory Id='ProgramMenuFolder'>
+        <Directory Id='ProgramMenuDir' Name='TYREX CAD 2027'>
+          <Component Id='ProgramMenuDirComp' Guid='498c131d-25b9-4cfa-965d-3b36156a9c6c'>
+            <RemoveFolder Id='ProgramMenuDir' On='uninstall' />
+            <RegistryValue
+              Root='HKCU'
+              Key='Software\Open CAD Studio'
+              Name='installed'
+              Type='integer'
+              Value='1'
+              KeyPath='yes' />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id='DesktopFolder' Name='!(loc.Desktop)'>
+        <Component Id='DesktopShortcutComp' Guid='d7511ae2-f1a6-4378-93a7-1ef87d345d6e'>
+          <Shortcut
+            Id='DesktopShortcut'
+            Name='TYREX CAD 2027'
+            Description='!(loc.Launch)'
+            Target='[APPLICATIONROOTDIRECTORY]TYREXCAD.exe'
+            WorkingDirectory='APPLICATIONROOTDIRECTORY'
+            Icon='AppIcon.ico'
+            IconIndex='0' />
+          <RegistryValue
+            Root='HKCU'
+            Key='Software\Open CAD Studio'
+            Name='desktop_shortcut'
+            Type='integer'
+            Value='1'
+            KeyPath='yes' />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id='Complete' Title='TYREX CAD 2027' Level='1' Display='expand'>
+      <ComponentRef Id='MainExecutable' />
+      <ComponentRef Id='DefaultPrograms' />
+      <ComponentRef Id='ProgramMenuDirComp' />
+      <Feature
+        Id='DesktopShortcut'
+        Title='!(loc.DesktopShortcut)'
+        Description='!(loc.DesktopShortcutDescription)'
+        Level='1'
+        Absent='allow'>
+        <ComponentRef Id='DesktopShortcutComp' />
+      </Feature>
+    </Feature>
+    <UIRef Id='OpenCADStudioUI' />
+
+  </Product>
+</Wix>

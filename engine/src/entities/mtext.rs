@@ -1,0 +1,952 @@
+use codec::entities::{AttachmentPoint, DrawingDirection, MText};
+
+use crate::command::EntityTransform;
+use crate::entities::common::{
+    edit_angle_prop as edit_angle, edit_prop as edit, num_prop as num_row, ro_prop as ro, square_grip, triangle_grip,
+};
+use crate::entities::text_support::{
+    clamp_mtext_column_count, layout_mtext, resolve_text_style, GlyphBox, MTextColumns,
+    MTextLayout, MTextRenderOpts, MTextVAnchor,
+};
+use crate::entities::traits::{Grippable, PropertyEditable, Transformable, RenderConvertible};
+use crate::scene::convert::acad_to_render::{RenderEntity, RenderObject};
+use crate::scene::model::object::{GripApply, GripDef, PropSection, PropValue, Property};
+use crate::scene::text::font_face::Face;
+use crate::scene::model::wire_model::SnapHint;
+use crate::t;
+
+/// The entity's `column_data` as the layout's column description.
+///
+/// `column_type` 0 means the MTEXT never opted into columns, so ignore whatever
+/// stale width/count sit alongside it. Static (1) and dynamic (2) both flow at
+/// the `\N` breaks in the value; the difference between them is how a *full*
+/// column spills into the next, which the layout does not model.
+fn columns_of(t: &MText) -> MTextColumns {
+    let c = &t.column_data;
+    if c.column_type == 0 {
+        return MTextColumns::default();
+    }
+    let count = clamp_mtext_column_count(c.column_count) as usize;
+    MTextColumns {
+        count,
+        width: c.width as f32,
+        gutter: c.gutter as f32,
+        flow_reversed: c.flow_reversed,
+        auto_height: c.auto_height,
+        heights: c
+            .heights
+            .iter()
+            .take(count)
+            .map(|height| *height as f32)
+            .collect(),
+    }
+}
+
+/// Combined attachment point shown as a single justify dropdown value.
+fn attachment_str(a: &AttachmentPoint) -> &'static str {
+    match a {
+        AttachmentPoint::TopLeft => "Top left",
+        AttachmentPoint::TopCenter => "Top center",
+        AttachmentPoint::TopRight => "Top right",
+        AttachmentPoint::MiddleLeft => "Middle left",
+        AttachmentPoint::MiddleCenter => "Middle center",
+        AttachmentPoint::MiddleRight => "Middle right",
+        AttachmentPoint::BottomLeft => "Bottom left",
+        AttachmentPoint::BottomCenter => "Bottom center",
+        AttachmentPoint::BottomRight => "Bottom right",
+    }
+}
+
+fn attachment_from_justify(value: &str) -> Option<AttachmentPoint> {
+    Some(match value {
+        "Top left" => AttachmentPoint::TopLeft,
+        "Top center" => AttachmentPoint::TopCenter,
+        "Top right" => AttachmentPoint::TopRight,
+        "Middle left" => AttachmentPoint::MiddleLeft,
+        "Middle center" => AttachmentPoint::MiddleCenter,
+        "Middle right" => AttachmentPoint::MiddleRight,
+        "Bottom left" => AttachmentPoint::BottomLeft,
+        "Bottom center" => AttachmentPoint::BottomCenter,
+        "Bottom right" => AttachmentPoint::BottomRight,
+        _ => return None,
+    })
+}
+
+fn drawing_dir_str(d: &DrawingDirection) -> &'static str {
+    match d {
+        DrawingDirection::LeftToRight => "Left to right",
+        DrawingDirection::TopToBottom => "Top to bottom",
+        DrawingDirection::ByStyle => "By style",
+    }
+}
+
+/// The text MTEXT lays out: its stored value, except that the spaces between
+/// a field's value and a right-to-left word right after it read with that
+/// word — the reference draws `שלום 0 עולם` with no gap after the field
+/// (the spaces end up after the word), while plain text keeps the gap.
+fn display_text(t: &MText, document: &codec::CadDocument) -> String {
+    use crate::entities::text_support::is_rtl_char;
+    let value = &t.value;
+    if !value.chars().any(is_rtl_char) {
+        return value.clone();
+    }
+    let Some(spans) = codec::fields::field_spans(document, t.common.handle, value) else {
+        return value.clone();
+    };
+    let mut out = value.clone();
+    for span in spans.iter().rev() {
+        let rest = &out[span.end..];
+        let gap = rest.len() - rest.trim_start_matches(' ').len();
+        let after = &rest[gap..];
+        if gap == 0 || !after.chars().next().is_some_and(is_rtl_char) {
+            continue;
+        }
+        let word = after.find(|c: char| c == ' ' || c == '\\').unwrap_or(after.len());
+        let moved = format!("{}{}{}", &after[..word], &rest[..gap], &after[word..]);
+        out.replace_range(span.end.., &moved);
+    }
+    out
+}
+
+/// The layout of an MTEXT as `to_render` draws it. Glyph boxes and the hatch island read this same
+/// layout, so they cannot drift from the drawn text.
+fn layout_of(t: &MText, document: &codec::CadDocument, want_glyph_boxes: bool) -> MTextLayout {
+    let resolved_style = resolve_text_style(&t.style, document);
+    let attach_h_anchor: f32 = match t.attachment_point {
+        AttachmentPoint::TopCenter
+        | AttachmentPoint::MiddleCenter
+        | AttachmentPoint::BottomCenter => 0.5,
+        AttachmentPoint::TopRight | AttachmentPoint::MiddleRight | AttachmentPoint::BottomRight => {
+            1.0
+        }
+        _ => 0.0,
+    };
+    let v_anchor = match t.attachment_point {
+        AttachmentPoint::TopLeft | AttachmentPoint::TopCenter | AttachmentPoint::TopRight => {
+            MTextVAnchor::Top
+        }
+        AttachmentPoint::MiddleLeft
+        | AttachmentPoint::MiddleCenter
+        | AttachmentPoint::MiddleRight => MTextVAnchor::Middle,
+        AttachmentPoint::BottomLeft
+        | AttachmentPoint::BottomCenter
+        | AttachmentPoint::BottomRight => MTextVAnchor::Bottom,
+    };
+    let rotation = if resolved_style.is_upside_down {
+        t.rotation as f32 + std::f32::consts::PI
+    } else {
+        t.rotation as f32
+    };
+    // A field shows its stored value: fields update on their evaluation
+    // events (open, save, plot, regen, UPDATEFIELD), never on a redraw.
+    let display = display_text(t, document);
+    layout_mtext(&MTextRenderOpts {
+        value: &display,
+        insertion: [
+            t.insertion_point.x,
+            t.insertion_point.y,
+            t.insertion_point.z,
+        ],
+        height: t.height as f32,
+        rect_w: t.rectangle_width as f32,
+        rotation,
+        style: &resolved_style,
+        attach_h_anchor,
+        v_anchor,
+        line_spacing_factor: t.line_spacing_factor as f32,
+        exact_line_spacing: matches!(
+            t.line_spacing_style,
+            codec::entities::LineSpacingStyle::Exactly
+        ),
+        rectangle_height: t.rectangle_height.unwrap_or(0.0) as f32,
+        vertical_text: matches!(t.drawing_direction, DrawingDirection::TopToBottom)
+            || matches!(t.drawing_direction, DrawingDirection::ByStyle)
+                && resolved_style.is_vertical,
+        want_glyph_boxes,
+        columns: columns_of(t),
+    })
+}
+
+/// Per-visible-character world-space boxes for the MText editor's click-to-select preview.
+pub fn glyph_boxes(t: &MText, document: &codec::CadDocument) -> Vec<GlyphBox> {
+    layout_of(t, document, true).glyph_boxes
+}
+
+#[cfg(test)]
+pub(crate) fn layout_for_test(t: &MText, document: &codec::CadDocument, boxes: bool) -> MTextLayout {
+    layout_of(t, document, boxes)
+}
+
+fn to_render(t: &MText, document: &codec::CadDocument) -> RenderEntity {
+    let layout = layout_of(t, document, false);
+    let insertion = glam::DVec3::new(
+        t.insertion_point.x,
+        t.insertion_point.y,
+        t.insertion_point.z,
+    );
+    RenderEntity {
+        pick_tris: Vec::new(),
+        object: RenderObject::Text(layout.strokes),
+        snap_pts: vec![(insertion, SnapHint::Insertion)],
+        tangent_geoms: vec![],
+        key_vertices: vec![],
+        fill_tris: vec![],
+    }
+}
+
+/// The island box an MTEXT leaves in a hatch: AutoCAD 2027's TEXTBOX loop for MTEXT, measured in
+/// plan/autocad/logs (h3c-c2-e/f/g, h3c-c3-m1 to m6 with Arial; kn1-051-mtext2 with txt.shx).
+/// With `h` the text height, `a` and `d` the font's ascent and descent in cap heights (see
+/// [`line_metrics_in_cap`]), the block runs from the first line's top (its ink, the ascent of its first
+/// line plus a quarter of `h`) down to the lowest baseline less the font's descent and a quarter of `h`.
+/// The stack is the real baselines ([`MTextLayout::line_baselines`]), so a rising line and every column
+/// count. The block's top is the insertion point for top attachments, half its height above it for middle
+/// ones and its full height above it for bottom ones. Horizontally, for a left attachment, AutoCAD starts
+/// each line's first ink on its column's left edge (the insertion for the first column), and the box runs
+/// from the furthest-left edge, less a quarter of `h`, to the end of the line that ends furthest right,
+/// plus a quarter of `h`. A line's end is its advance for a TrueType face and its last ink for a stroke
+/// face (see [`text_box_local`]). A block of several columns is one box around all of them. Other
+/// attachments keep the ink box of the drawn lines (no rule measured yet). Its corners turn with the text
+/// about the insertion point. Vertical text has no rule measured yet: `None`.
+pub(crate) fn mtext_island_box(t: &MText, document: &codec::CadDocument) -> Option<[[f64; 2]; 4]> {
+    let resolved_style = resolve_text_style(&t.style, document);
+    let vertical = matches!(t.drawing_direction, DrawingDirection::TopToBottom)
+        || matches!(t.drawing_direction, DrawingDirection::ByStyle) && resolved_style.is_vertical;
+    if vertical {
+        return None;
+    }
+    let h = t.height;
+    if !(h.is_finite() && h > 0.0) {
+        return None;
+    }
+    let face = crate::scene::text::font_face::Face::resolve(&resolved_style.font_name);
+    let (ascent, descent) = line_metrics_in_cap(&face)?;
+    let layout = layout_of(t, document, false);
+    let theta = t.rotation
+        + if resolved_style.is_upside_down {
+            std::f64::consts::PI
+        } else {
+            0.0
+        };
+    let (sin, cos) = theta.sin_cos();
+    let ins = [t.insertion_point.x, t.insertion_point.y];
+    // Entity-local coordinates from the insertion point: u along the text, v up.
+    let to_local = |x: f64, y: f64| {
+        let (dx, dy) = (x - ins[0], y - ins[1]);
+        [dx * cos + dy * sin, -dx * sin + dy * cos]
+    };
+    let lines = layout.line_count.max(1);
+    // Each line's baseline in the layout's own v. The steps are not uniform once a line's ink rises
+    // above its cap, and columns share baselines, so the stack is read from these, not counted.
+    let baselines: Vec<f64> = layout.line_baselines.iter().map(|&v| f64::from(v)).collect();
+    // Stroke points are already turned by the run's rotation, so a point is origin + point. Each
+    // line's ink is kept by the sub-line the layout laid its stroke on.
+    let mut ink_u = [f64::INFINITY, f64::NEG_INFINITY];
+    // Per line: the first and last ink along u, and the lowest ink along v.
+    let mut line_ink: Vec<Option<[f64; 3]>> = vec![None; lines];
+    for (stroke_index, stroke) in layout.strokes.iter().enumerate() {
+        let index = layout
+            .stroke_lines
+            .get(stroke_index)
+            .copied()
+            .unwrap_or(0)
+            .min(lines - 1);
+        for point in stroke
+            .strokes
+            .iter()
+            .flatten()
+            .chain(stroke.fill_tris.iter())
+        {
+            let [u, v] = to_local(
+                stroke.origin[0] + f64::from(point[0]),
+                stroke.origin[1] + f64::from(point[1]),
+            );
+            ink_u[0] = ink_u[0].min(u);
+            ink_u[1] = ink_u[1].max(u);
+            let slot = line_ink[index].get_or_insert([u, u, v]);
+            slot[0] = slot[0].min(u);
+            slot[1] = slot[1].max(u);
+            slot[2] = slot[2].min(v);
+        }
+    }
+    if !ink_u.iter().all(|u| u.is_finite()) {
+        return None;
+    }
+    // The stack runs from the first baseline down to the lowest one, through every step (rises and
+    // every column included): a second column's lines reach down no further than the first's.
+    let first_baseline = baselines.first().copied().unwrap_or(f64::from(layout.v_offset));
+    let lowest_baseline = baselines.iter().copied().fold(first_baseline, f64::min);
+    let below_last = first_baseline - lowest_baseline;
+    // The lowest ink under its baseline (0.294 h for a g) sets the block's depth, and so where a
+    // bottom attachment puts the block; the font's descent only pads the box below the baseline.
+    let lowest_ink = line_ink
+        .iter()
+        .flatten()
+        .map(|[_, _, lowest]| *lowest)
+        .fold(f64::INFINITY, f64::min);
+    let ink_depth = if lowest_ink.is_finite() {
+        (lowest_baseline - lowest_ink).max(0.0)
+    } else {
+        0.0
+    };
+    let block = h + below_last + ink_depth;
+    let top_of_block = match t.attachment_point {
+        AttachmentPoint::TopLeft | AttachmentPoint::TopCenter | AttachmentPoint::TopRight => 0.0,
+        AttachmentPoint::MiddleLeft
+        | AttachmentPoint::MiddleCenter
+        | AttachmentPoint::MiddleRight => block / 2.0,
+        AttachmentPoint::BottomLeft
+        | AttachmentPoint::BottomCenter
+        | AttachmentPoint::BottomRight => block,
+    };
+    let grow = h * 0.25;
+    let top = top_of_block + (ascent - 1.0) * h + grow;
+    let bottom = top_of_block - h - below_last - descent * h - grow;
+    let left_attached = matches!(
+        t.attachment_point,
+        AttachmentPoint::TopLeft | AttachmentPoint::MiddleLeft | AttachmentPoint::BottomLeft
+    );
+    let (left, right) = if left_attached {
+        let advances = matches!(face, Face::Ttf { .. });
+        let mut left = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        for (index, ink) in line_ink.iter().enumerate() {
+            let Some([first_ink, last_ink, _]) = *ink else {
+                continue;
+            };
+            // The line starts on its column's left edge: its first ink is moved onto that edge, and
+            // its origin moves with it (a column's left edge is the insertion for the first column).
+            let column_left = f64::from(layout.line_lefts.get(index).copied().unwrap_or(0.0));
+            let origin = 2.0 * column_left - first_ink;
+            // A TrueType line ends at its advance; a stroke line at its last ink, from the edge.
+            let end = if advances {
+                f64::from(*layout.line_widths.get(index)?)
+            } else {
+                last_ink - column_left
+            };
+            left = left.min(origin);
+            right = right.max(origin + end);
+        }
+        (left - grow, right + grow)
+    } else {
+        (ink_u[0] - grow, ink_u[1] + grow)
+    };
+    Some(
+        [[left, bottom], [right, bottom], [right, top], [left, top]]
+            .map(|[u, v]| [ins[0] + u * cos - v * sin, ins[1] + u * sin + v * cos]),
+    )
+}
+
+/// Arial's ascender and descender over its cap height (1466 units), the line metrics MTEXT boxes
+/// have always used. A stroke face has no metric measured, so it keeps these.
+const ARIAL_ASCENT_IN_CAP: f64 = 1854.0 / 1466.0;
+const ARIAL_DESCENT_IN_CAP: f64 = 434.0 / 1466.0;
+
+/// The ascent and descent below the baseline of a font, in cap heights, for an MTEXT box: a TrueType
+/// face's hhea ascender and descender over the height of `H`; an SHX face's cap at 1 with no descent
+/// (kn1-051-mtext2: LINE ONE and LINE TWO); a stroke face's Arial values. `None` when a TrueType face's
+/// metrics cannot be read, so the box is not guessed.
+fn line_metrics_in_cap(face: &Face) -> Option<(f64, f64)> {
+    match face {
+        Face::Ttf { family, .. } => ttf_metrics_in_cap(family),
+        Face::Shx { .. } => Some((1.0, 0.0)),
+        Face::Lff(_) => Some((ARIAL_ASCENT_IN_CAP, ARIAL_DESCENT_IN_CAP)),
+        Face::WithBig { primary, .. } => line_metrics_in_cap(primary),
+    }
+}
+
+fn ttf_metrics_in_cap(family: &str) -> Option<(f64, f64)> {
+    crate::scene::text::sysfont::with_face_data(family, |data, index| {
+        let face = ttf_parser::Face::parse(data, index).ok()?;
+        let cap = face.glyph_index('H').and_then(|g| face.glyph_bounding_box(g))?.y_max;
+        (cap > 0).then(|| {
+            (
+                f64::from(face.ascender()) / f64::from(cap),
+                f64::from(-face.descender()) / f64::from(cap),
+            )
+        })
+    })
+    .flatten()
+}
+
+/// EXPLODE: one single-line TEXT per laid-out run, at the run's own baseline
+/// origin, height, rotation and width, so the result sits where the MTEXT was
+/// drawn. Inline colours carry over as true colours. (#760)
+// ponytail: one TEXT per run (word), not merged per line; merge same-format runs if users ask.
+pub(crate) fn explode_mtext(t: &MText, document: &codec::CadDocument) -> Vec<codec::EntityType> {
+    let RenderObject::Text(strokes) = to_render(t, document).object else {
+        return Vec::new();
+    };
+    strokes
+        .into_iter()
+        .filter_map(|stroke| {
+            let run = stroke.run?;
+            if run.text.trim().is_empty() {
+                return None;
+            }
+            let mut text = codec::entities::Text::with_value(
+                run.text,
+                codec::types::Vector3::new(stroke.origin[0], stroke.origin[1], t.insertion_point.z),
+            );
+            text.common = t.common.clone();
+            text.common.handle = codec::Handle::NULL;
+            if let Some([r, g, b]) = stroke.color {
+                let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                text.common.color = codec::types::Color::Rgb { r: byte(r), g: byte(g), b: byte(b) };
+            }
+            text.style = t.style.clone();
+            text.height = run.height as f64;
+            text.rotation = run.rotation as f64;
+            text.width_factor = run.width_factor as f64;
+            text.oblique_angle = run.oblique as f64;
+            text.normal = t.normal;
+            Some(codec::EntityType::Text(text))
+        })
+        .collect()
+}
+
+/// The MTEXT's attachment anchors in the shared layout vocabulary.
+fn attach_anchors(t: &MText) -> (f32, MTextVAnchor) {
+    let h: f32 = match t.attachment_point {
+        AttachmentPoint::TopCenter
+        | AttachmentPoint::MiddleCenter
+        | AttachmentPoint::BottomCenter => 0.5,
+        AttachmentPoint::TopRight | AttachmentPoint::MiddleRight | AttachmentPoint::BottomRight => {
+            1.0
+        }
+        _ => 0.0,
+    };
+    let v = match t.attachment_point {
+        AttachmentPoint::TopLeft | AttachmentPoint::TopCenter | AttachmentPoint::TopRight => {
+            MTextVAnchor::Top
+        }
+        AttachmentPoint::MiddleLeft
+        | AttachmentPoint::MiddleCenter
+        | AttachmentPoint::MiddleRight => MTextVAnchor::Middle,
+        AttachmentPoint::BottomLeft
+        | AttachmentPoint::BottomCenter
+        | AttachmentPoint::BottomRight => MTextVAnchor::Bottom,
+    };
+    (h, v)
+}
+
+/// Flow axis + attachment-side factor, from the shared text-grip helper.
+fn width_grip_axis(t: &MText) -> (glam::DVec3, f64) {
+    let (h, v) = attach_anchors(t);
+    crate::entities::text_support::flow_grip_axis(
+        t.rotation,
+        matches!(t.drawing_direction, DrawingDirection::TopToBottom),
+        h,
+        v,
+    )
+}
+
+fn grips(t: &MText) -> Vec<GripDef> {
+    let p = glam::DVec3::new(
+        t.insertion_point.x,
+        t.insertion_point.y,
+        t.insertion_point.z,
+    );
+    let (dir, k) = width_grip_axis(t);
+    let column_count = clamp_mtext_column_count(t.column_data.column_count);
+    let columns_active =
+        t.column_data.column_type != 0 && column_count > 1 && t.column_data.width > 0.0;
+    let block_width = if columns_active {
+        t.column_data.width * column_count as f64
+            + t.column_data.gutter * (column_count - 1) as f64
+    } else {
+        t.rectangle_width.max(0.0)
+    };
+    let width_grip = p + dir * (k * block_width);
+    let mut result = vec![square_grip(0, p), triangle_grip(1, width_grip)];
+
+    let height = t
+        .rectangle_height
+        .or_else(|| t.column_data.heights.first().copied())
+        .unwrap_or(0.0);
+    if height > 0.0 && !(columns_active && t.column_data.auto_height) {
+        let (sin, cos) = t.rotation.sin_cos();
+        let down = glam::DVec3::new(sin, -cos, 0.0);
+        let (_, vertical) = attach_anchors(t);
+        let factor = match vertical {
+            MTextVAnchor::Top
+            | MTextVAnchor::MiddleOfTopLine
+            | MTextVAnchor::BottomOfTopLine => 1.0,
+            MTextVAnchor::Middle => 0.5,
+            MTextVAnchor::Bottom | MTextVAnchor::MiddleOfBottomLine => -1.0,
+        };
+        result.push(triangle_grip(2, p + down * (factor * height)));
+    }
+    if columns_active {
+        result.push(triangle_grip(3, p + dir * (k * t.column_data.width)));
+        result.push(triangle_grip(
+            4,
+            p + dir * (k * (t.column_data.width + t.column_data.gutter)),
+        ));
+    }
+    result
+}
+
+fn columns_str(c: &codec::entities::MTextColumnData) -> &'static str {
+    match c.column_type {
+        1 => "Static",
+        2 => "Dynamic",
+        _ => "No columns",
+    }
+}
+
+fn properties(t: &MText, text_style_names: &[String]) -> Vec<PropSection> {
+    // Absolute line-space distance for single spacing (~1.66 * height) scaled
+    // by the line-spacing factor.
+    let line_space_distance = t.height * 1.666_666_666_666_667 * t.line_spacing_factor;
+    let text_frame_on = (t.background_fill_flags & 0x10) != 0;
+    // Defined width is reported by Properties but is not edited there. Defined
+    // height remains live for static columns or manual-height dynamic columns.
+    let col_type = t.column_data.column_type;
+    let height_editable = col_type == 1 || (col_type == 2 && !t.column_data.auto_height);
+    vec![
+        PropSection {
+            title: t!("Text").into_owned(),
+            props: vec![
+                Property {
+                    label: t!("Contents").into_owned(),
+                    field: "content",
+                    value: PropValue::PlainText(t.value.clone()),
+                },
+                Property {
+                    label: t!("Style").into_owned(),
+                    field: "style",
+                    value: PropValue::Choice {
+                        selected: if t.style.trim().is_empty() {
+                            "Standard".into()
+                        } else {
+                            t.style.clone()
+                        },
+                        options: text_style_names.to_vec(),
+                    },
+                },
+                ro(
+                    t!("Annotative").as_ref(),
+                    "annotative",
+                    if t.is_annotative { "Yes" } else { "No" },
+                ),
+                Property {
+                    label: t!("Justify").into_owned(),
+                    field: "justify",
+                    value: PropValue::Choice {
+                        selected: attachment_str(&t.attachment_point).to_string(),
+                        options: [
+                            "Top left",
+                            "Top center",
+                            "Top right",
+                            "Middle left",
+                            "Middle center",
+                            "Middle right",
+                            "Bottom left",
+                            "Bottom center",
+                            "Bottom right",
+                        ]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    },
+                },
+                Property {
+                    label: t!("Direction").into_owned(),
+                    field: "direction",
+                    value: PropValue::Choice {
+                        selected: drawing_dir_str(&t.drawing_direction).to_string(),
+                        options: ["By style", "Left to right", "Top to bottom"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                },
+                // Fixed by the style when the style says so — see Text.
+                crate::entities::common::num_prop(
+                    t!("Text height").as_ref(),
+                    "height",
+                    t.height,
+                    crate::entities::common::style_fixed_height(&t.style).is_none(),
+                ),
+                edit_angle(t!("Rotation").as_ref(), "rotation", t.rotation.to_degrees()),
+                edit(t!("Line space factor").as_ref(), "line_spacing", t.line_spacing_factor),
+                edit(t!("Line space distance").as_ref(), "line_space_distance", line_space_distance),
+                Property {
+                    label: t!("Line space style").into_owned(),
+                    field: "line_space_style",
+                    value: PropValue::Choice {
+                        selected: match t.line_spacing_style {
+                            codec::entities::LineSpacingStyle::Exactly => "Exactly",
+                            _ => "At least",
+                        }
+                        .to_string(),
+                        options: ["At least", "Exactly"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                },
+                Property {
+                    label: t!("Background mask").into_owned(),
+                    field: "background_mask",
+                    value: PropValue::Choice {
+                        selected: if t.background_fill_flags & 0x01 != 0 {
+                            "Fill".into()
+                        } else if t.background_fill_flags & 0x02 != 0 {
+                            "Mask".into()
+                        } else {
+                            "Off".into()
+                        },
+                        options: ["Off", "Fill", "Mask"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                },
+                num_row(t!("Defined width").as_ref(), "rect_w", t.rectangle_width, false),
+                num_row(
+                    t!("Defined height").as_ref(),
+                    "rect_h",
+                    t.rectangle_height.unwrap_or(0.0),
+                    height_editable,
+                ),
+                Property {
+                    label: t!("Columns").into_owned(),
+                    field: "columns",
+                    value: PropValue::Choice {
+                        selected: columns_str(&t.column_data).to_string(),
+                        options: ["No columns", "Static", "Dynamic"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                },
+                Property {
+                    label: t!("Text frame").into_owned(),
+                    field: "text_frame",
+                    value: PropValue::BoolToggle {
+                        field: "text_frame",
+                        value: text_frame_on,
+                    },
+                },
+            ],
+        },
+        PropSection {
+            title: t!("Geometry").into_owned(),
+            props: vec![
+                edit(t!("Position X").as_ref(), "ins_x", t.insertion_point.x),
+                edit(t!("Position Y").as_ref(), "ins_y", t.insertion_point.y),
+                edit(t!("Position Z").as_ref(), "ins_z", t.insertion_point.z),
+            ],
+        },
+    ]
+}
+
+fn apply_geom_prop(t: &mut MText, field: &str, value: &str) {
+    match field {
+        "content" => {
+            t.value = value.to_string();
+            return;
+        }
+        "style" => {
+            t.style = value.to_string();
+            return;
+        }
+        "justify" => {
+            if let Some(next) = attachment_from_justify(value) {
+                t.attachment_point = next;
+            }
+            return;
+        }
+        "background_mask" => {
+            // Clear both fill bits, then set the chosen one. 0x01 = use the
+            // background-fill colour, 0x02 = use the drawing-window colour (mask).
+            t.background_fill_flags &= !0x03;
+            match value {
+                "Fill" => t.background_fill_flags |= 0x01,
+                "Mask" => t.background_fill_flags |= 0x02,
+                _ => {}
+            }
+            return;
+        }
+        "text_frame" => {
+            // Rendered as a checkbox (BoolToggle) → the toggle sends "toggle";
+            // flip the frame bit. Accept explicit "On"/"Off" too for safety.
+            match value {
+                "toggle" => t.background_fill_flags ^= 0x10,
+                "On" => t.background_fill_flags |= 0x10,
+                _ => t.background_fill_flags &= !0x10,
+            }
+            return;
+        }
+        "direction" => {
+            t.drawing_direction = match value {
+                "Left to right" => DrawingDirection::LeftToRight,
+                "Top to bottom" => DrawingDirection::TopToBottom,
+                "By style" => DrawingDirection::ByStyle,
+                _ => return,
+            };
+            return;
+        }
+        "line_space_style" => {
+            t.line_spacing_style = match value {
+                "Exactly" => codec::entities::LineSpacingStyle::Exactly,
+                "At least" => codec::entities::LineSpacingStyle::AtLeast,
+                _ => return,
+            };
+            return;
+        }
+        "columns" => {
+            let new_type = match value {
+                "Static" => 1,
+                "Dynamic" => 2,
+                _ => 0,
+            };
+            // Compute defaults before borrowing column_data mutably.
+            let default_w = if t.rectangle_width > 0.0 {
+                t.rectangle_width
+            } else {
+                t.height * 10.0
+            };
+            let default_gut = t.height.max(1.0);
+            let cd = &mut t.column_data;
+            // Turning columns on from none seeds a consistent layout so the
+            // stored data isn't a half-set column definition; the count / width
+            // / gutter rows refine it. Dynamic columns default to auto-height.
+            if new_type != 0 && cd.column_type == 0 {
+                if cd.column_count < 2 {
+                    cd.column_count = 2;
+                }
+                if cd.width <= 0.0 {
+                    cd.width = default_w;
+                }
+                if cd.gutter <= 0.0 {
+                    cd.gutter = default_gut;
+                }
+                cd.auto_height = new_type == 2;
+            }
+            cd.column_type = new_type;
+            return;
+        }
+        _ => {}
+    }
+    let Some(v) = crate::entities::common::parse_row_number(field, value) else {
+        return;
+    };
+    match field {
+        "ins_x" => t.insertion_point.x = v,
+        "ins_y" => t.insertion_point.y = v,
+        "ins_z" => t.insertion_point.z = v,
+        "height" if v > 0.0 => t.height = v,
+        "rect_h" if v >= 0.0 => t.rectangle_height = (v > 0.0).then_some(v),
+        "rotation" => t.rotation = v.to_radians(),
+        "line_spacing" if (0.25..=4.0).contains(&v) => t.line_spacing_factor = v,
+        // Editing the absolute distance back-solves the line-spacing factor so
+        // the two stay consistent (distance = height × 5/3 × factor).
+        "line_space_distance" if v > 0.0 => {
+            let denom = t.height * 1.666_666_666_666_667;
+            if denom > 0.0 {
+                let factor = v / denom;
+                if (0.25..=4.0).contains(&factor) {
+                    t.line_spacing_factor = factor;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_grip(t: &mut MText, grip_id: usize, apply: GripApply) {
+    match (grip_id, apply) {
+        (0, GripApply::Absolute(p)) => {
+            t.insertion_point.x = p.x as f64;
+            t.insertion_point.y = p.y as f64;
+            t.insertion_point.z = p.z as f64;
+        }
+        (0, GripApply::Translate(d)) => {
+            t.insertion_point.x += d.x as f64;
+            t.insertion_point.y += d.y as f64;
+            t.insertion_point.z += d.z as f64;
+        }
+        (1, GripApply::Absolute(p)) => {
+            // Project onto the flow axis the grip is drawn on, undoing the
+            // attachment-side factor so dragging the grip on either side of
+            // the insertion widens the same box.
+            let (dir, k) = width_grip_axis(t);
+            let dx = p.x as f64 - t.insertion_point.x;
+            let dy = p.y as f64 - t.insertion_point.y;
+            let projected = dx * dir.x + dy * dir.y;
+            let width = (projected / k).max(0.0);
+            let column_count = clamp_mtext_column_count(t.column_data.column_count);
+            if t.column_data.column_type != 0 && column_count > 1 {
+                t.column_data.column_count = column_count;
+                let gaps = (column_count - 1) as f64;
+                t.column_data.width =
+                    ((width - t.column_data.gutter * gaps) / column_count as f64)
+                        .max(0.01);
+            } else {
+                t.rectangle_width = width;
+            }
+        }
+        (2, GripApply::Absolute(p)) => {
+            let (sin, cos) = t.rotation.sin_cos();
+            let down = glam::DVec3::new(sin, -cos, 0.0);
+            let delta = glam::DVec3::new(
+                p.x as f64 - t.insertion_point.x,
+                p.y as f64 - t.insertion_point.y,
+                p.z as f64 - t.insertion_point.z,
+            );
+            let (_, vertical) = attach_anchors(t);
+            let factor = match vertical {
+                MTextVAnchor::Top
+                | MTextVAnchor::MiddleOfTopLine
+                | MTextVAnchor::BottomOfTopLine => 1.0,
+                MTextVAnchor::Middle => 0.5,
+                MTextVAnchor::Bottom | MTextVAnchor::MiddleOfBottomLine => -1.0,
+            };
+            let height = (delta.dot(down) / factor).max(0.01);
+            t.rectangle_height = Some(height);
+            if t.column_data.column_type != 0 && !t.column_data.auto_height {
+                let column_count = clamp_mtext_column_count(t.column_data.column_count);
+                t.column_data.column_count = column_count;
+                t.column_data.heights = vec![height; column_count as usize];
+            }
+        }
+        (3, GripApply::Absolute(p)) => {
+            let (dir, k) = width_grip_axis(t);
+            let delta = glam::DVec3::new(
+                p.x as f64 - t.insertion_point.x,
+                p.y as f64 - t.insertion_point.y,
+                0.0,
+            );
+            t.column_data.width = (delta.dot(dir) / k).max(0.01);
+        }
+        (4, GripApply::Absolute(p)) => {
+            let (dir, k) = width_grip_axis(t);
+            let delta = glam::DVec3::new(
+                p.x as f64 - t.insertion_point.x,
+                p.y as f64 - t.insertion_point.y,
+                0.0,
+            );
+            t.column_data.gutter =
+                (delta.dot(dir) / k - t.column_data.width).max(0.0);
+        }
+        _ => {}
+    }
+}
+
+fn apply_transform(t: &mut MText, tr: &EntityTransform) {
+    crate::scene::view::transform::apply_standard_entity_transform(t, tr, |entity, p1, p2| {
+        crate::scene::view::transform::reflect_xy_point(
+            &mut entity.insertion_point.x,
+            &mut entity.insertion_point.y,
+            p1,
+            p2,
+        );
+        let dx = (p2.x - p1.x) as f64;
+        let dy = (p2.y - p1.y) as f64;
+        let line_angle = dy.atan2(dx);
+        entity.rotation = 2.0 * line_angle - entity.rotation;
+    });
+}
+
+impl RenderConvertible for MText {
+    fn to_render(&self, document: &codec::CadDocument) -> Option<RenderEntity> {
+        Some(to_render(self, document))
+    }
+}
+
+impl Grippable for MText {
+    fn grips(&self) -> Vec<GripDef> {
+        grips(self)
+    }
+
+    fn apply_grip(&mut self, grip_id: usize, apply: GripApply) {
+        apply_grip(self, grip_id, apply);
+    }
+
+    fn grip_menu(&self, grip_id: usize) -> Vec<crate::scene::model::object::GripMenuItem> {
+        use crate::scene::model::object::{GripMenuAction, GripMenuItem};
+        if grip_id == 0 {
+            // Insertion point
+            vec![
+                GripMenuItem {
+                    label: "Stretch",
+                    action: GripMenuAction::Stretch,
+                },
+                GripMenuItem {
+                    label: "Move with Text",
+                    action: GripMenuAction::MoveWithText,
+                },
+                GripMenuItem {
+                    label: "Rotate",
+                    action: GripMenuAction::RotateText,
+                },
+            ]
+        } else {
+            // Width grip
+            vec![GripMenuItem {
+                label: "Stretch",
+                action: GripMenuAction::Stretch,
+            }]
+        }
+    }
+
+    fn apply_grip_menu(&mut self, _grip_id: usize, _action: crate::scene::model::object::GripMenuAction) {
+        // Rotate needs a follow-up angle handled by
+        // `apply_grip_menu_value`; Move-with-Text is the default drag.
+    }
+
+    fn grip_menu_value_prompt(
+        &self,
+        _grip_id: usize,
+        action: crate::scene::model::object::GripMenuAction,
+    ) -> Option<&'static str> {
+        use crate::scene::model::object::GripMenuAction as A;
+        match action {
+            A::RotateText => Some("Rotation (deg)"),
+            _ => None,
+        }
+    }
+
+    fn apply_grip_menu_value(
+        &mut self,
+        _grip_id: usize,
+        action: crate::scene::model::object::GripMenuAction,
+        value: f64,
+    ) {
+        use crate::scene::model::object::GripMenuAction as A;
+        if matches!(action, A::RotateText) {
+            self.rotation = value.to_radians();
+        }
+    }
+}
+
+impl PropertyEditable for MText {
+    fn geometry_properties(&self, text_style_names: &[String]) -> Vec<PropSection> {
+        properties(self, text_style_names)
+    }
+
+    fn apply_geom_prop(&mut self, field: &str, value: &str) {
+        apply_geom_prop(self, field, value);
+    }
+}
+
+impl Transformable for MText {
+    fn apply_transform(&mut self, t: &EntityTransform) {
+        apply_transform(self, t);
+    }
+}
+
+impl crate::entities::traits::TextContent for codec::entities::MText {
+    fn text_content(&self) -> Option<String> {
+        Some(self.value.clone())
+    }
+    fn replace_text(&mut self, search: &str, rep: &str) {
+        let search_lc = search.to_lowercase();
+        if self.value.to_lowercase().contains(&search_lc) {
+            self.value = self.value.replace(search, rep);
+        }
+    }
+}

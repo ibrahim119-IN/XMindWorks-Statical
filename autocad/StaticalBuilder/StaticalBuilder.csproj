@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net48;net8.0-windows;net10.0-windows</TargetFrameworks>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>12</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>StaticalBuilder</AssemblyName>
+    <RootNamespace>StaticalBuilder</RootNamespace>
+    <Version>1.0.0</Version>
+    <Company>XMindWorks</Company>
+    <Product>XMindWorks Statical</Product>
+    <AcadR25Dir Condition="'$(AcadR25Dir)' == ''">$(ProgramFiles)\Autodesk\AutoCAD 2025</AcadR25Dir>
+    <AcadR26Dir Condition="'$(AcadR26Dir)' == ''">$(ProgramFiles)\Autodesk\AutoCAD 2027</AcadR26Dir>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="StaticalBuilder.UI" />
+  </ItemGroup>
+
+  <!-- AutoCAD 2018 to 2024 run on the .NET Framework: the same sources build for net48 against the AutoCAD reference assemblies
+       of one series (AcadFx: the AutoCAD.NET package version: 22.0.0 = 2018, 23.0.0 = 2019-2020, 24.0.0 = 2021-2024; Build.ps1
+       builds each). PolySharp gives the compiler the attribute types C# 12 needs; nothing of it ships. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net48'">
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The .NET Framework library carries no nullable annotations: the checks stay with the newer runtime's builds. -->
+    <Nullable>annotations</Nullable>
+    <AcadFx Condition="'$(AcadFx)' == ''">22.0.0</AcadFx>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
+    <PackageReference Include="AutoCAD.NET" Version="$(AcadFx)" IncludeAssets="compile" PrivateAssets="all" />
+    <PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="all" />
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <!-- ZipArchive for the Excel bar list (XlsxWriter.cs): a framework library on net48, part of the runtime on the newer ones. -->
+    <Reference Include="System.IO.Compression" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows'">
+    <Reference Include="accoremgd">
+      <HintPath>$(AcadR25Dir)\accoremgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="acdbmgd">
+      <HintPath>$(AcadR25Dir)\acdbmgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Reference Include="accoremgd">
+      <HintPath>$(AcadR26Dir)\accoremgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="acdbmgd">
+      <HintPath>$(AcadR26Dir)\acdbmgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

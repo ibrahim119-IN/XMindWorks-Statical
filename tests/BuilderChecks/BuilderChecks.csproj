@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../autocad/StaticalBuilder/DxfFiles.cs" Link="DxfFiles.cs" />
+    <Compile Include="../../autocad/StaticalBuilder/CommandCatalog.cs" Link="CommandCatalog.cs" />
+    <Compile Include="../../autocad/StaticalBuilder.UI/BuilderTools.cs" Link="BuilderTools.cs" />
+  </ItemGroup>
+</Project>

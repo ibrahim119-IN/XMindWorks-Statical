@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <StartupObject>StaticalBuilder.Setup.Preview</StartupObject>
+    <LangVersion>12</LangVersion>
+    <ApplicationIcon>../../autocad/StaticalBuilder.Setup/StaticalBuilder.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.Xml.Linq" />
+    <Compile Include="../../autocad/StaticalBuilder.Setup/Program.cs" Link="Installer.cs" />
+    <Compile Include="../../autocad/StaticalBuilder.Setup/SetupWindow.cs" Link="Window.cs" />
+  </ItemGroup>
+</Project>
