@@ -622,6 +622,38 @@ impl Scene {
             }
         }
 
+        // Revit-style clean join of intersecting/abutting shear walls: whenever any wall was
+        // added, moved, resized, state-changed, erased or undone, touching walls of the same state
+        // and plane weld into one monolithic outline and one continuous associative hatch.
+        let is_wall = |entity: &EntityType| {
+            matches!(
+                StructRecord::from_xdata(&entity.common().extended_data),
+                Ok(Some(StructRecord::Object(StructKind::Wall { .. })))
+            )
+        };
+        if net.iter().any(|(handle, _)| {
+            self.document.get_entity(*handle).is_some_and(is_wall)
+                || self
+                    .recorded_entity_before(*handle)
+                    .flatten()
+                    .is_some_and(|before| is_wall(&before))
+        }) {
+            let changes = crate::modules::structure::wall_join::plan(self)
+                .map_err(|error| error.to_string())?;
+            if !changes.is_empty() {
+                for (_, report) in super::apply_record_changes(self, changes)
+                    .map_err(|error| error.to_string())?
+                {
+                    result.extend(report.changes());
+                    for notice in report.notices {
+                        if !self.structural_follow_notices.contains(&notice) {
+                            self.structural_follow_notices.push(notice);
+                        }
+                    }
+                }
+            }
+        }
+
         // The merged PC base of the footings: whenever a footing was added, moved, edited, erased
         // or restored by undo, the footings whose PC outlines meet share one outline (the engineer,
         // 2026-11-17; `modules::structure::footing_pc`). Written here, in the same undo step.

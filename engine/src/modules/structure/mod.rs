@@ -16,5 +16,6 @@ pub mod opening;
 pub mod ribbon;
 pub mod slab;
 pub mod wall;
+pub mod wall_join;
 
 pub use ribbon::StructureModule;

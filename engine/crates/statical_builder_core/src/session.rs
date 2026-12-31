@@ -636,17 +636,11 @@ impl Worker {
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
         let started = Instant::now();
         let filtered = snapshot::filter(&bytes, &selection.iter().copied().collect())?;
-        let snapshot_path = work_dir.join("snapshot.dxf");
-        std::fs::write(&snapshot_path, filtered).map_err(|error| error.to_string())?;
         let filter_ms = started.elapsed().as_secs_f64() * 1000.0;
         let app = self.app.get_or_insert_with(Headless::new);
         let started = Instant::now();
-        let opened = app.request(json!({"op":"open","path":snapshot_path,"discard":true,
-            "convert_v1_mline_breaks":false}));
+        app.open_bytes(Path::new(path), filtered, false)?;
         let open_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if opened["ok"] != true {
-            return Err(opened["error"].as_str().unwrap_or("open failed").to_owned());
-        }
         let mut session = Session {
             snapshot: bytes,
             work_dir,
@@ -746,28 +740,13 @@ impl Worker {
             }
         }
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let filtered = snapshot::filter(&bytes, &keep)?;
-        let (document, _) = ecad::io::load_bytes_finalized_with_mline_conversion(
-            Path::new(path),
-            filtered.clone(),
-            false,
-        )?;
+        let (filtered, structural_modified) =
+            snapshot::filter_checking_structural(&bytes, &keep, &modified)?;
         for handle in &modified {
-            if document
-                .get_entity(Handle::new(*handle))
-                .is_some_and(|entity| {
-                    entity
-                        .common()
-                        .extended_data
-                        .get_record(ecad::structural::APP_NAME)
-                        .is_some()
-                })
-                && !imaged.contains(handle)
-            {
+            if structural_modified.contains(handle) && !imaged.contains(handle) {
                 return Err(format!("no before-image for {handle:X}"));
             }
         }
-        drop(document);
         let mut before: Vec<_> = before
             .into_iter()
             .map(|(handle, entity)| (handle, Some(entity)))
@@ -791,14 +770,8 @@ impl Worker {
         for path in self.commit_files.drain(..) {
             let _ = std::fs::remove_file(path);
         }
-        let snapshot_path = work_dir.join("snapshot.dxf");
-        std::fs::write(&snapshot_path, filtered).map_err(|error| error.to_string())?;
         let app = self.app.get_or_insert_with(Headless::new);
-        let opened = app.request(json!({"op":"open","path":snapshot_path,"discard":true,
-            "convert_v1_mline_breaks":false}));
-        if opened["ok"] != true {
-            return Err(opened["error"].as_str().unwrap_or("open failed").to_owned());
-        }
+        app.open_bytes(Path::new(path), filtered, false)?;
         let mut session = Session {
             snapshot: bytes,
             work_dir,
@@ -981,14 +954,8 @@ impl Worker {
         if from.is_some() && targets.is_empty() {
             return Ok(refused(Vec::new(), "There are no destination objects to match."));
         }
-        let snapshot_path = work_dir.join("snapshot.dxf");
-        std::fs::write(&snapshot_path, filtered).map_err(|error| error.to_string())?;
         let app = self.app.get_or_insert_with(Headless::new);
-        let opened = app.request(json!({"op":"open","path":snapshot_path,"discard":true,
-            "convert_v1_mline_breaks":false}));
-        if opened["ok"] != true {
-            return Err(opened["error"].as_str().unwrap_or("open failed").to_owned());
-        }
+        app.open_bytes(Path::new(path), filtered, false)?;
         let mut session = Session {
             snapshot: bytes,
             work_dir,

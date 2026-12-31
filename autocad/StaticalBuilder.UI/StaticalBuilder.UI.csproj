@@ -10,7 +10,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>StaticalBuilder.UI</AssemblyName>
     <RootNamespace>StaticalBuilder.UI</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Company>XMindWorks</Company>
     <Product>XMindWorks Statical</Product>
     <AcadR25Dir Condition="'$(AcadR25Dir)' == ''">$(ProgramFiles)\Autodesk\AutoCAD 2025</AcadR25Dir>

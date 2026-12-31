@@ -104,14 +104,13 @@ internal static class ConnectionCache
     {
         state.Reports = new Dictionary<string, ConnectionReport>(StringComparer.OrdinalIgnoreCase);
         state.Problem = null;
-        string path = Path.Combine(Path.GetTempPath(), $"StaticalBuilder-{Guid.NewGuid():N}.dxf");
+        string? path = null;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         state.Reading = true;
         try
         {
             using DocumentLock locked = doc.LockDocument();
-            DrawingBridge.PrepareSnapshot(doc);
-            doc.Database.DxfOut(path, 16, false);
+            path = DrawingCopy.Acquire(doc);
             ConnectionsReply reply = NativeCore.ReadConnections(NativeCore.Connections(path, "{\"all\":true}"));
             if (reply.Error is string refusal)
             {
@@ -133,16 +132,7 @@ internal static class ConnectionCache
             state.Reading = false;
             state.ReadAt = state.Changes;
             Trace.Note($"ConnectionCache.Read {clock.ElapsedMilliseconds} ms, {state.Reports.Count} reports, problem={state.Problem ?? "none"}");
-            try
-            {
-                File.Delete(path);
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            DrawingCopy.ReleaseAndClean(path);
         }
     }
 }

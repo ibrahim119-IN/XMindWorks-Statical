@@ -399,7 +399,9 @@ impl Scene {
         let mutates_block_structure =
             matches!(&entity, EntityType::Block(_) | EntityType::BlockEnd(_));
         let creates_section_structure = self.prepare_section_objects(&mut entity);
-        let hatch_seed = if let EntityType::Hatch(dxf) = &entity {
+        let hatch_seed = if self.skip_render_caches {
+            None
+        } else if let EntityType::Hatch(dxf) = &entity {
             let color = self.render_style(&entity).0;
             Self::hatch_model_from_dxf(dxf, color)
         } else if let EntityType::Solid(solid) = &entity {
@@ -408,12 +410,14 @@ impl Scene {
         } else {
             None
         };
-        let image_seed = self.image_seed_for(&entity);
-        let facet_res = self.document.header.facet_resolution;
-        let chordal_deflection =
-            crate::entities::solid3d::display_deflection(&self.document.header, facet_res);
-        let isolines = crate::entities::solid3d::clamp_header_isolines(self.document.header.isolines);
-        let mesh_seed = if matches!(
+        let image_seed = if self.skip_render_caches {
+            None
+        } else {
+            self.image_seed_for(&entity)
+        };
+        let mesh_seed = if self.skip_render_caches {
+            None
+        } else if matches!(
             &entity,
             EntityType::Solid3D(_)
                 | EntityType::Region(_)
@@ -423,6 +427,11 @@ impl Scene {
                 | EntityType::PolygonMesh(_)
                 | EntityType::PolyfaceMesh(_)
         ) {
+            let facet_res = self.document.header.facet_resolution;
+            let chordal_deflection =
+                crate::entities::solid3d::display_deflection(&self.document.header, facet_res);
+            let isolines =
+                crate::entities::solid3d::clamp_header_isolines(self.document.header.isolines);
             let color = self.render_style(&entity).0;
             crate::entities::solid3d::tessellate_volume(
                 &entity,
@@ -790,6 +799,9 @@ impl Scene {
     }
 
     pub(crate) fn reseed_derived_caches(&mut self, handle: Handle) {
+        if self.skip_render_caches {
+            return;
+        }
         let (hatch_seed, image_seed) = match self.document.get_entity(handle) {
             None => (None, None),
             Some(entity) => {
@@ -2889,9 +2901,11 @@ impl Scene {
     /// outside the normal `add_entity` path (e.g. REFCLOSE SAVE).
     pub fn rebuild_derived_caches(&mut self) {
         self.invalidate_dependency_index();
-        self.populate_hatches_from_document_unbumped();
-        self.populate_images_from_document_unbumped();
-        self.populate_meshes_impl(false, false);
+        if !self.skip_render_caches {
+            self.populate_hatches_from_document_unbumped();
+            self.populate_images_from_document_unbumped();
+            self.populate_meshes_impl(false, false);
+        }
         self.bump_geometry();
     }
 

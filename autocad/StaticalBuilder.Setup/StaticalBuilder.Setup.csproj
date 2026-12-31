@@ -10,7 +10,7 @@
     <RootNamespace>StaticalBuilder.Setup</RootNamespace>
     <Company>XMindWorks</Company>
     <Product>XMindWorks Statical</Product>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon Condition="Exists('$(BuilderIcon)')">$(BuilderIcon)</ApplicationIcon>
   </PropertyGroup>

@@ -105,17 +105,17 @@ public partial class StructureCommands
         Editor ed = doc.Editor;
         bool completed = false;
         string? workDir = null;
+        string? snapshot = null;
         bool begun = false;
         try
         {
             Trace.Note($"{command} applying field={field} value={value} ids={ids.Length}");
             workDir = Path.Combine(Path.GetTempPath(), "StaticalBuilder-" + Guid.NewGuid().ToString("N"));
             var bridge = new DrawingBridge(doc);
-            string snapshot;
             try
             {
                 Directory.CreateDirectory(workDir);
-                snapshot = bridge.Snapshot(workDir);
+                snapshot = DrawingCopy.Acquire(doc);
             }
             catch (System.Exception error)
             {
@@ -179,6 +179,7 @@ public partial class StructureCommands
             }
             finally
             {
+                DrawingCopy.ReleaseAndClean(snapshot);
                 try
                 {
                     if (workDir is not null)
@@ -200,22 +201,12 @@ public partial class StructureCommands
     /// while the drawing has not changed since (<see cref="DrawingCopy"/>); the caller gives it back with DeleteCopy either way.</summary>
     private static string? WriteCopy(Document doc, string command)
     {
-        if (DrawingCopy.Kept(doc) is string kept)
-        {
-            return kept;
-        }
-        string path = Path.Combine(Path.GetTempPath(), $"StaticalBuilder-{Guid.NewGuid():N}.dxf");
         try
         {
-            DrawingBridge.PrepareSnapshot(doc);
-            doc.Database.DxfOut(path, 16, false);
-            // After the write: preparing the snapshot can itself change the drawing once (the multiline styles it lists).
-            DrawingCopy.Keep(doc, path);
-            return path;
+            return DrawingCopy.Acquire(doc);
         }
         catch (System.Exception error)
         {
-            DeleteCopy(path);
             Messages.Error(doc.Editor, "Could not copy the drawing for the core · try again", $"{command}: {error.Message}");
             return null;
         }
@@ -226,24 +217,7 @@ public partial class StructureCommands
     /// virus scanner, say) stays in the temp folder rather than hiding the
     /// command's result.
     /// </summary>
-    private static void DeleteCopy(string path)
-    {
-        // The drawing's kept copy, or a copy another caller still holds, stays (DrawingCopy).
-        if (!DrawingCopy.Release(path))
-        {
-            return;
-        }
-        try
-        {
-            File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
+    private static void DeleteCopy(string path) => DrawingCopy.ReleaseAndClean(path);
 
     /// <summary>Runs a core call; prints a missing or mismatched core library instead of failing.</summary>
     internal static bool TryCore<T>(Editor ed, string command, Func<T> call, [NotNullWhen(true)] out T? result)

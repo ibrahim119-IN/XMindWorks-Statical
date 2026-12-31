@@ -179,7 +179,7 @@ fn connections_reply(path: &str, request: &serde_json::Value) -> serde_json::Val
     let Some(mut handles) = handles else {
         return failed("Connections: invalid request from the AutoCAD plugin.".to_owned());
     };
-    let document = match read_copy(path, "Connections") {
+    let document = match read_copy_structural(path, "Connections") {
         Ok(document) => document,
         Err(lines) => return failed(lines.join("\n")),
     };
@@ -409,6 +409,26 @@ fn read_copy(input: &str, command: &str) -> Result<codec::CadDocument, Vec<Strin
     std::fs::read(input)
         .map_err(|error| error.to_string())
         .and_then(|bytes| ecad::io::load_bytes_finalized(Path::new(input), bytes))
+        .map(|(document, _)| document)
+        .map_err(|error| {
+            vec![format!(
+                "{command}: could not read the drawing copy: {error}"
+            )]
+        })
+}
+
+/// Fast structural-only loader for Connections and ETABS queries: strips non-structural
+/// architectural background entities before parsing into `CadDocument`, falling back to full
+/// parsing if the DXF is binary or malformed.
+fn read_copy_structural(input: &str, command: &str) -> Result<codec::CadDocument, Vec<String>> {
+    let bytes = std::fs::read(input)
+        .map_err(|error| vec![format!("{command}: could not read the drawing copy: {error}")])?;
+    let empty = std::collections::HashSet::new();
+    let parsed_bytes = match snapshot::filter(&bytes, &empty) {
+        Ok(filtered) => filtered,
+        Err(_) => bytes,
+    };
+    ecad::io::load_bytes_finalized(Path::new(input), parsed_bytes)
         .map(|(document, _)| document)
         .map_err(|error| {
             vec![format!(

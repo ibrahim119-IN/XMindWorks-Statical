@@ -1,4 +1,4 @@
-# XMindWorks Statical 1.0.0 — Developer & Build Notes
+# XMindWorks Statical 1.1.0 — Developer & Build Notes
 
 ## Scope and boundaries
 

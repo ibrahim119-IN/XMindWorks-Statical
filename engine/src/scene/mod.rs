@@ -3058,6 +3058,8 @@ pub struct Scene {
     pub(crate) structural_records_known: bool,
     /// The block-edit scope included in the cached record membership.
     pub(crate) structural_records_block: Option<Handle>,
+    /// True in headless CAD bridge mode: skips GUI hatch/image/3D-mesh GPU cache builds.
+    pub(crate) skip_render_caches: bool,
 }
 
 fn section_frame(
@@ -3349,6 +3351,7 @@ impl Scene {
             structural_record_handles: HashSet::default(),
             structural_records_known: false,
             structural_records_block: None,
+            skip_render_caches: false,
         }
     }
 

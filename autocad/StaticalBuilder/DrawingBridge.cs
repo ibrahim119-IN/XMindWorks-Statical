@@ -253,7 +253,8 @@ internal sealed class DrawingBridge
                 // solid band, a wall's fill) go behind the objects, and the pick area of a slab behind everything.
                 // The first change in a drawing this session looks at every object (a drawing made before this order, or
                 // a column block made before its pick fill), later ones only at the objects they touch.
-                bool firstChange = !FilledDrawings.Contains(db);
+                IntPtr dbKey = db.UnmanagedObject;
+                bool firstChange = !FilledDrawings.Contains(dbKey);
                 List<ObjectId> touched = firstChange
                     ? ((BlockTableRecord)tr.GetObject(ModelSpaceId(db, tr), OpenMode.ForRead)).Cast<ObjectId>().ToList()
                     : commit.Added.Concat(commit.Modified).Select(Resolve).ToList();
@@ -294,7 +295,7 @@ internal sealed class DrawingBridge
                 }
                 if (firstChange)
                 {
-                    FilledDrawings.Add(db);
+                    MarkDrawingFilled(db, dbKey);
                 }
                 // Inside the transaction, so a failure here takes the whole change back.
                 if (commit.Insunits is int units)
@@ -589,8 +590,17 @@ internal sealed class DrawingBridge
 
     private const string ColumnAreaLayer = "STR COL AREA";
 
-    // The drawings whose every column block has been given its pick fill this session.
-    private static readonly HashSet<Database> FilledDrawings = new();
+    // The drawings whose every column block has been given its pick fill this session, keyed by native DB pointer
+    // so managed wrapper recreation never forces repeated full-ModelSpace scans.
+    private static readonly HashSet<IntPtr> FilledDrawings = new();
+
+    private static void MarkDrawingFilled(Database db, IntPtr dbKey)
+    {
+        if (FilledDrawings.Add(dbKey))
+        {
+            db.DatabaseToBeDestroyed += (_, _) => FilledDrawings.Remove(dbKey);
+        }
+    }
 
     /// <summary>
     /// Adds the near-clear solid pick fill (layer STR COL AREA, no plot, 90% transparent: the core's COLUMN_AREA_LAYER
@@ -654,45 +664,27 @@ internal sealed class DrawingBridge
 
     internal static void PrepareSnapshot(Document doc)
     {
-        Database db = doc.Database;
-        try
+        if (DrawingCopy.IsPrepared(doc))
         {
-            int listed = ListOrphanStyles(db);
-            if (listed > 0)
-            {
-                Messages.Warning(doc.Editor, ListedMessage(listed));
-            }
+            return;
         }
-        catch (System.Exception error)
+        Database db = doc.Database;
+        int listed = ScanMlineStyles(db, out int nullStyleCount, out System.Exception? listingError);
+        if (listed > 0)
+        {
+            Messages.Warning(doc.Editor, ListedMessage(listed));
+        }
+        if (listingError is not null)
         {
             // The copy for the core does not need the listing; only a save does. The tool goes on.
-            Messages.Error(doc.Editor, "Could not list the drawing's multiline styles · the tool goes on", $"Statical Builder: {error.Message}");
+            Messages.Error(doc.Editor, "Could not list the drawing's multiline styles · the tool goes on", $"Statical Builder: {listingError.Message}");
         }
-        int count = 0;
-        using Transaction tr = db.TransactionManager.StartTransaction();
-        var blocks = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-        Autodesk.AutoCAD.Runtime.RXClass mlineClass = Autodesk.AutoCAD.Runtime.RXObject.GetClass(typeof(Mline));
-        foreach (ObjectId blockId in blocks)
-        {
-            var block = (BlockTableRecord)tr.GetObject(blockId, OpenMode.ForRead);
-            if (block.IsFromExternalReference || block.IsDependent)
-            {
-                continue;
-            }
-            foreach (ObjectId id in block)
-            {
-                if (id.ObjectClass == mlineClass && tr.GetObject(id, OpenMode.ForRead) is Mline mline && mline.Style.IsNull)
-                {
-                    count++;
-                }
-            }
-        }
-        tr.Commit();
-        if (count > 0)
+        if (nullStyleCount > 0)
         {
             throw new InvalidOperationException(
-                $"{count} multiline(s) in this drawing have no multiline style (a save dropped it). Run AUDIT, answer Yes, then run the command again.");
+                $"{nullStyleCount} multiline(s) in this drawing have no multiline style (a save dropped it). Run AUDIT, answer Yes, then run the command again.");
         }
+        DrawingCopy.MarkPrepared(doc);
     }
 
     internal static string ListedMessage(int count) =>
@@ -700,14 +692,26 @@ internal sealed class DrawingBridge
 
     internal static int ListOrphanStyles(Database db)
     {
-        int count = 0;
-        if (db.MLStyleDictionaryId.IsNull)
+        int listed = ScanMlineStyles(db, out _, out System.Exception? error);
+        if (error is not null)
         {
-            return count;
+            throw error;
         }
+        return listed;
+    }
+
+    // Single-pass scan over non-xref blocks: lists any orphaned MlineStyle back into MLStyleDictionary AND counts
+    // Mlines with a null style in one transaction instead of scanning the entire drawing twice.
+    private static int ScanMlineStyles(Database db, out int nullStyleCount, out System.Exception? listingError)
+    {
+        int listed = 0;
+        nullStyleCount = 0;
+        listingError = null;
         using Transaction tr = db.TransactionManager.StartTransaction();
         var blocks = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-        var dict = (DBDictionary)tr.GetObject(db.MLStyleDictionaryId, OpenMode.ForRead);
+        DBDictionary? dict = db.MLStyleDictionaryId.IsNull
+            ? null
+            : (DBDictionary)tr.GetObject(db.MLStyleDictionaryId, OpenMode.ForRead);
         Autodesk.AutoCAD.Runtime.RXClass mlineClass = Autodesk.AutoCAD.Runtime.RXObject.GetClass(typeof(Mline));
         foreach (ObjectId blockId in blocks)
         {
@@ -720,38 +724,54 @@ internal sealed class DrawingBridge
             foreach (ObjectId id in block)
             {
                 // Only multilines are opened: a drawing can hold many thousands of other objects.
-                if (id.ObjectClass != mlineClass || tr.GetObject(id, OpenMode.ForRead) is not Mline mline || mline.Style.IsNull)
+                if (id.ObjectClass != mlineClass || tr.GetObject(id, OpenMode.ForRead) is not Mline mline)
                 {
                     continue;
                 }
-                if (tr.GetObject(mline.Style, OpenMode.ForRead) is not MlineStyle style)
+                if (mline.Style.IsNull)
+                {
+                    nullStyleCount++;
+                    continue;
+                }
+                if (dict is null || listingError is not null)
                 {
                     continue;
                 }
-                // Listed already, or owned by something else than the style list: leave it.
-                if (!style.OwnerId.IsNull && (style.OwnerId != db.MLStyleDictionaryId || dict.Contains(mline.Style)))
+                try
                 {
-                    continue;
-                }
-                string name = style.Name;
-                if (dict.Contains(name) && dict.GetAt(name) != mline.Style)
-                {
-                    for (int suffix = 2; dict.Contains(name); suffix++)
+                    if (tr.GetObject(mline.Style, OpenMode.ForRead) is not MlineStyle style)
                     {
-                        name = $"{style.Name}_{suffix}";
+                        continue;
                     }
+                    // Listed already, or owned by something else than the style list: leave it.
+                    if (!style.OwnerId.IsNull && (style.OwnerId != db.MLStyleDictionaryId || dict.Contains(mline.Style)))
+                    {
+                        continue;
+                    }
+                    string name = style.Name;
+                    if (dict.Contains(name) && dict.GetAt(name) != mline.Style)
+                    {
+                        for (int suffix = 2; dict.Contains(name); suffix++)
+                        {
+                            name = $"{style.Name}_{suffix}";
+                        }
+                    }
+                    tr.GetObject(db.MLStyleDictionaryId, OpenMode.ForWrite);
+                    tr.GetObject(mline.Style, OpenMode.ForWrite);
+                    if (style.Name != name)
+                    {
+                        style.Name = name;
+                    }
+                    dict.SetAt(name, style);
+                    listed++;
                 }
-                tr.GetObject(db.MLStyleDictionaryId, OpenMode.ForWrite);
-                tr.GetObject(mline.Style, OpenMode.ForWrite);
-                if (style.Name != name)
+                catch (System.Exception error)
                 {
-                    style.Name = name;
+                    listingError = error;
                 }
-                dict.SetAt(name, style);
-                count++;
             }
         }
         tr.Commit();
-        return count;
+        return listed;
     }
 }

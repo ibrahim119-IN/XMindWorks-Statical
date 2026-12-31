@@ -96,12 +96,12 @@ $entries = foreach ($file in $items) {
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $payload = Join-Path $out 'payload.zip'
-$portable = Join-Path $out 'XMindWorks-Statical-AutoCAD-1.0.0.zip'
+$portable = Join-Path $out 'XMindWorks-Statical-AutoCAD-1.1.0.zip'
 [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle,$payload,[System.IO.Compression.CompressionLevel]::Optimal,$false)
 [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle,$portable,[System.IO.Compression.CompressionLevel]::Optimal,$true)
 $setupBuild = Join-Path $out 'setup-build'
 $icon = Join-Path $plugin 'StaticalBuilder.Setup\StaticalBuilder.ico'
 Invoke-BuilderDotNet @('build', (Join-Path $plugin 'StaticalBuilder.Setup\StaticalBuilder.Setup.csproj'),
     '-c','Release','--artifacts-path',$setupBuild,"-p:BuilderPayload=$payload","-p:BuilderIcon=$icon",'-p:DebugType=none')
-Copy-Item -LiteralPath (Join-Path $setupBuild 'bin\StaticalBuilder.Setup\release\XMindWorks-Statical-Setup.exe') -Destination (Join-Path $out 'XMindWorks-Statical-Setup-1.0.0.exe')
+Copy-Item -LiteralPath (Join-Path $setupBuild 'bin\StaticalBuilder.Setup\release\XMindWorks-Statical-Setup.exe') -Destination (Join-Path $out 'XMindWorks-Statical-Setup-1.1.0.exe')
 Write-Host "XMindWorks Statical ready in $out"

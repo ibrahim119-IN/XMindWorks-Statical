@@ -77,7 +77,7 @@ internal sealed class SetupWindow : Form
 
         // Sidebar red signature bar + footer
         sidebar.Controls.Add(new Panel { BackColor = BrandRed, Bounds = new Rectangle(22, 386, 34, 3) });
-        sidebar.Controls.Add(LabelAt(22, 398, 182, 20, "Version 1.0.0", 9.5F, Color.White, FontStyle.Bold));
+        sidebar.Controls.Add(LabelAt(22, 398, 182, 20, "Version 1.1.0", 9.5F, Color.White, FontStyle.Bold));
         sidebar.Controls.Add(LabelAt(22, 421, 182, 19, "Open source  /  GPL-3.0", 8.8F, IceMuted));
         sidebar.Controls.Add(LabelAt(22, 443, 182, 19, "Powered by XMindWorks", 8.8F, IceMuted));
 

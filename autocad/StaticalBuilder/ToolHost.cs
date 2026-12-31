@@ -202,17 +202,17 @@ internal static class ToolHost
         // Markers of an earlier tool reached the bare command line before this command was typed.
         markersInFlight = 0;
         string? workDir = null;
+        string? snapshot = null;
         bool begun = false;
         try
         {
             workDir = Path.Combine(Path.GetTempPath(), "StaticalBuilder-" + Guid.NewGuid().ToString("N"));
             var bridge = new DrawingBridge(doc);
-            string snapshot;
             try
             {
                 Directory.CreateDirectory(workDir);
                 using var snapshotTrace = Trace.Measure("ToolHost.Run.Snapshot");
-                snapshot = bridge.Snapshot(workDir);
+                snapshot = DrawingCopy.Acquire(doc);
             }
             catch (System.Exception error)
             {
@@ -321,6 +321,7 @@ internal static class ToolHost
                 firstPanel = false;
                 PromptButtons.Clear(doc);
                 PanelChanged?.Invoke(doc, null, false, false);
+                DrawingCopy.ReleaseAndClean(snapshot);
                 try
                 {
                     if (workDir is not null)
@@ -810,10 +811,11 @@ internal static class ToolHost
 
     private sealed class PreviewJig : DrawJig
     {
+        private static readonly Tolerance PointTolerance = new(1e-9, 1e-9);
         private readonly ToolStep step;
         private bool hasPoint;
         private Point3d previewPoint;
-        private IReadOnlyList<double[][]>? polylines;
+        private Point3d[][]? cachedPolylines;
 
         internal Point3d Point { get; private set; }
         internal PromptPointResult? Response { get; private set; }
@@ -856,7 +858,7 @@ internal static class ToolHost
                 }
                 return SamplerStatus.Cancel;
             }
-            if (hasPoint && result.Value == Point)
+            if (hasPoint && result.Value.IsEqualTo(Point, PointTolerance))
             {
                 return SamplerStatus.NoChange;
             }
@@ -900,18 +902,25 @@ internal static class ToolHost
         {
             try
             {
-                if (polylines is null || previewPoint != Point)
+                if (cachedPolylines is null || !previewPoint.IsEqualTo(Point, PointTolerance))
                 {
-                    polylines = NativeCore.Preview(Point.X, Point.Y, Point.Z);
+                    IReadOnlyList<double[][]> raw = NativeCore.Preview(Point.X, Point.Y, Point.Z);
+                    var converted = new Point3d[raw.Count][];
+                    for (int p = 0; p < raw.Count; p++)
+                    {
+                        double[][] polyline = raw[p];
+                        var points = new Point3d[polyline.Length];
+                        for (int i = 0; i < polyline.Length; i++)
+                        {
+                            points[i] = new Point3d(polyline[i][0], polyline[i][1], polyline[i][2]);
+                        }
+                        converted[p] = points;
+                    }
+                    cachedPolylines = converted;
                     previewPoint = Point;
                 }
-                foreach (double[][] polyline in polylines)
+                foreach (Point3d[] points in cachedPolylines)
                 {
-                    var points = new Point3d[polyline.Length];
-                    for (int i = 0; i < polyline.Length; i++)
-                    {
-                        points[i] = new Point3d(polyline[i][0], polyline[i][1], polyline[i][2]);
-                    }
                     using var collection = new Point3dCollection(points);
                     draw.Geometry.Polyline(collection, Vector3d.ZAxis, IntPtr.Zero);
                 }

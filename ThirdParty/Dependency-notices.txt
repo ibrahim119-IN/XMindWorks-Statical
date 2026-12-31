@@ -1,4 +1,4 @@
-STATICAL BUILDER 1.0.0
+STATICAL BUILDER 1.1.0
 Dependency notices for the Windows build. Cargo entries include build dependencies and may include optional code not used at runtime. See Cargo.lock and the original manifests for details.
 
 adler2 2.0.1 / 0BSD OR MIT OR Apache-2.0 / Na21c914647d3, N1bc86297d032, N30fefc3a7d6a

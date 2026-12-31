@@ -443,6 +443,27 @@ impl OpenCADStudio {
                     .structural_follow_notices
                     .extend(report.notices);
             }
+            // Preserve Revit-style joined wall outlines and continuous hatches after hatch restyle.
+            if hatches.iter().any(|kind| {
+                structural::ColumnState::ALL
+                    .iter()
+                    .any(|state| HatchKind::state(*state) == *kind)
+            }) {
+                let wall_changes =
+                    crate::modules::structure::wall_join::plan_with_style(&self.tabs[i].scene, Some(&style))
+                        .map_err(|error| error.to_string())?;
+                if !wall_changes.is_empty() {
+                    for (_, report) in
+                        structural::apply_record_changes(&mut self.tabs[i].scene, wall_changes)
+                            .map_err(|error| error.to_string())?
+                    {
+                        self.tabs[i]
+                            .scene
+                            .structural_follow_notices
+                            .extend(report.notices);
+                    }
+                }
+            }
             Ok::<(), String>(())
         })();
         self.tabs[i].scene.structural_follow_active = active;

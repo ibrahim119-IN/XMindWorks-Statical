@@ -22,6 +22,7 @@ internal sealed class EditWatcher
     private Dictionary<string, string> images = new();
     private Dictionary<string, string> marks = new();
     private HashSet<ObjectId> added = new();
+    private readonly Dictionary<ObjectId, string> mlineStyleNames = new();
     private int commandDepth;
     private int lispDepth;
     private bool lockHeld;
@@ -288,6 +289,7 @@ internal sealed class EditWatcher
         images.Clear();
         marks.Clear();
         added.Clear();
+        mlineStyleNames.Clear();
         UpdateIdle();
     }
 
@@ -306,8 +308,10 @@ internal sealed class EditWatcher
         images = new Dictionary<string, string>();
         marks = new Dictionary<string, string>();
         added = new HashSet<ObjectId>();
+        mlineStyleNames.Clear();
         UpdateIdle();
         string? workDir = null;
+        string? snapshot = null;
         try
         {
             var addedHandles = new HashSet<string>();
@@ -339,34 +343,38 @@ internal sealed class EditWatcher
             var modified = new List<string>();
             var removed = new List<string>();
             var before = new List<string>();
-            foreach (KeyValuePair<string, string> image in beforeImages)
+            if (beforeImages.Count > 0)
             {
-                if (appendedHandles.Contains(image.Key))
+                // One shared transaction for the entire modified-entity batch instead of N+M nested transactions.
+                using Transaction tr = doc.Database.TransactionManager.StartOpenCloseTransaction();
+                foreach (KeyValuePair<string, string> image in beforeImages)
                 {
-                    continue;
-                }
-                bool missing = !doc.Database.TryGetObjectId(new Handle(Convert.ToInt64(image.Key, 16)), out ObjectId id)
-                    || id.IsNull || id.IsErased;
-                if (!missing)
-                {
-                    try
+                    if (appendedHandles.Contains(image.Key))
                     {
-                        using Transaction tr = doc.Database.TransactionManager.StartOpenCloseTransaction();
-                        bool unchanged = tr.GetObject(id, OpenMode.ForRead) is Entity entity
-                            && beforeMarks.TryGetValue(image.Key, out string? mark)
-                            && ComparisonMark(entity, BuildImage(entity)) == mark;
-                        tr.Commit();
-                        if (unchanged)
+                        continue;
+                    }
+                    bool missing = !doc.Database.TryGetObjectId(new Handle(Convert.ToInt64(image.Key, 16)), out ObjectId id)
+                        || id.IsNull || id.IsErased;
+                    if (!missing)
+                    {
+                        try
                         {
-                            continue;
+                            bool unchanged = tr.GetObject(id, OpenMode.ForRead) is Entity entity
+                                && beforeMarks.TryGetValue(image.Key, out string? mark)
+                                && ComparisonMark(entity, BuildImage(entity, tr)) == mark;
+                            if (unchanged)
+                            {
+                                continue;
+                            }
+                        }
+                        catch (System.Exception)
+                        {
                         }
                     }
-                    catch (System.Exception)
-                    {
-                    }
+                    (missing ? removed : modified).Add(image.Key);
+                    before.Add(image.Value);
                 }
-                (missing ? removed : modified).Add(image.Key);
-                before.Add(image.Value);
+                tr.Commit();
             }
             if (addedHandles.Count == 0 && modified.Count == 0 && removed.Count == 0)
             {
@@ -381,7 +389,7 @@ internal sealed class EditWatcher
             workDir = Path.Combine(Path.GetTempPath(), "StaticalBuilder-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(workDir);
             var bridge = new DrawingBridge(doc);
-            string snapshot = bridge.Snapshot(workDir);
+            snapshot = DrawingCopy.Acquire(doc);
             string request;
             using (var buffer = new MemoryStream())
             {
@@ -431,6 +439,8 @@ internal sealed class EditWatcher
         }
         finally
         {
+            DrawingCopy.ReleaseAndClean(snapshot);
+            mlineStyleNames.Clear();
             try
             {
                 if (workDir is not null)
@@ -460,7 +470,7 @@ internal sealed class EditWatcher
         }
     }
 
-    private string? BuildImage(Entity entity)
+    private string? BuildImage(Entity entity, Transaction? activeTr = null)
     {
         using ResultBuffer? data = entity.GetXDataForApplication("TYREX_STRUCT");
         if (data is null)
@@ -498,10 +508,9 @@ internal sealed class EditWatcher
             }
             else if (entity is Mline mline)
             {
-                using Transaction tr = doc.Database.TransactionManager.StartOpenCloseTransaction();
-                var style = (MlineStyle)tr.GetObject(mline.Style, OpenMode.ForRead);
+                string styleName = ReadMlineStyleName(mline.Style, activeTr);
                 writer.WriteStartObject();
-                writer.WriteString("style", style.Name);
+                writer.WriteString("style", styleName);
                 writer.WriteNumber("justification", (int)mline.Justification);
                 writer.WriteNumber("scale", mline.Scale);
                 writer.WriteBoolean("closed", mline.IsClosed);
@@ -515,7 +524,6 @@ internal sealed class EditWatcher
                 }
                 writer.WriteEndArray();
                 writer.WriteEndObject();
-                tr.Commit();
             }
             else if (entity is BlockReference block)
             {
@@ -537,6 +545,27 @@ internal sealed class EditWatcher
             writer.WriteEndObject();
         }
         return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    private string ReadMlineStyleName(ObjectId styleId, Transaction? activeTr)
+    {
+        if (mlineStyleNames.TryGetValue(styleId, out string? cached))
+        {
+            return cached;
+        }
+        string name;
+        if (activeTr is not null)
+        {
+            name = ((MlineStyle)activeTr.GetObject(styleId, OpenMode.ForRead)).Name;
+        }
+        else
+        {
+            using Transaction tr = doc.Database.TransactionManager.StartOpenCloseTransaction();
+            name = ((MlineStyle)tr.GetObject(styleId, OpenMode.ForRead)).Name;
+            tr.Commit();
+        }
+        mlineStyleNames[styleId] = name;
+        return name;
     }
 
     private static string ComparisonMark(Entity entity, string? image)

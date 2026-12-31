@@ -391,7 +391,7 @@ fn vertices_of(ring: &[DVec2]) -> Vec<Vector2> {
 }
 
 /// One outline ring as a closed LWPOLYLINE in the centreline's frame.
-fn outline_polyline(ring: &[DVec2], centre: &LwPolyline) -> LwPolyline {
+pub(crate) fn outline_polyline(ring: &[DVec2], centre: &LwPolyline) -> LwPolyline {
     LwPolyline {
         vertices: ring
             .iter()
@@ -407,7 +407,7 @@ fn outline_polyline(ring: &[DVec2], centre: &LwPolyline) -> LwPolyline {
 /// The state hatch over the region the rings enclose: one path per ring. A ring
 /// inside another is an island of it, flagged by the nesting the drawing's hatches
 /// use, so a closed core is hatched between its outer and inner rings.
-fn wall_hatch(
+pub(crate) fn wall_hatch(
     rings: &[Vec<DVec2>],
     normal: Vector3,
     elevation: f64,

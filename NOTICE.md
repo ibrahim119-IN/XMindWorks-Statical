@@ -1,4 +1,4 @@
-# XMindWorks Statical 1.0.0
+# XMindWorks Statical 1.1.0
 
 An independent, native, open-source AutoCAD add-in for structural drafting, architectural-to-structural conversion, full drawing DXF, and ETABS geometry DXF — part of the XMindWorks engineering suite.
 

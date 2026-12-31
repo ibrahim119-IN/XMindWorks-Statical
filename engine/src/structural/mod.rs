@@ -540,6 +540,17 @@ pub(crate) fn plan_pieces_only(
     added: Vec<EntityType>,
     removed: Vec<Handle>,
 ) -> Result<RecordChange, StructError> {
+    plan_pieces_with_hatch(source, handle, regenerated, added, removed, None)
+}
+
+pub(crate) fn plan_pieces_with_hatch(
+    source: &impl RecordSource,
+    handle: Handle,
+    regenerated: Vec<(Handle, EntityType)>,
+    added: Vec<EntityType>,
+    removed: Vec<Handle>,
+    hatch_rings: Option<HatchRings>,
+) -> Result<RecordChange, StructError> {
     let doc = source.structural_document();
     let record = StructRecord::read(doc, handle)?.ok_or(StructError::NoRecord)?;
     let layer = doc
@@ -555,7 +566,7 @@ pub(crate) fn plan_pieces_only(
         regenerated,
         added,
         removed,
-        hatch_rings: None,
+        hatch_rings,
         slab: None,
         labels: None,
     })

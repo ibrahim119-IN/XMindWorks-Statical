@@ -19,7 +19,47 @@ impl Headless {
         app.tool_palette_file = None;
         app.config_hold_saves = true;
         app.savetime_min = 0;
+        for tab in &mut app.tabs {
+            tab.scene.skip_render_caches = true;
+        }
         Self { app }
+    }
+
+    /// Loads a filtered DXF snapshot directly from memory without writing/reading a temporary file
+    /// and without building unused GUI render caches.
+    pub fn open_bytes(
+        &mut self,
+        path: &std::path::Path,
+        bytes: Vec<u8>,
+        convert_v1_mline_breaks: bool,
+    ) -> Result<(), String> {
+        let (doc, _) = crate::io::load_bytes_finalized_with_mline_conversion(
+            path,
+            bytes,
+            convert_v1_mline_breaks,
+        )
+        .map_err(|e| format!("open: {e}"))?;
+        let i = self.app.active_tab;
+        self.app.tabs[i].scene.clear();
+        self.app.tabs[i].scene.skip_render_caches = true;
+        self.app.tabs[i].scene.document = doc;
+        self.app.tabs[i].scene.bump_layout_epoch();
+        self.app.tabs[i].scene.bump_scale_epoch();
+        self.app.tabs[i].scene.bump_ucs_epoch();
+        self.app.tabs[i].scene.load_named_parameters_from_document();
+        self.app.tabs[i]
+            .scene
+            .load_parametric_constraints_from_document();
+        self.app.tabs[i].scene.material_base_dir = path.parent().map(std::path::PathBuf::from);
+        crate::app::style_ops::ensure_standard_styles(&mut self.app.tabs[i].scene.document);
+        self.app.tabs[i].adopt_active_ucs_from_header();
+        self.app.tabs[i].current_path = Some(path.to_path_buf());
+        self.app.tabs[i].is_start = false;
+        self.app.tabs[i].history = crate::app::document::HistoryState::default();
+        self.app.tabs[i].edit_revision = self.app.tabs[i].edit_revision.wrapping_add(1);
+        self.app.tabs[i].dirty = false;
+        self.app.tabs[i].scene.rebuild_derived_caches();
+        Ok(())
     }
 
     pub fn request(&mut self, mut req: Value) -> Value {

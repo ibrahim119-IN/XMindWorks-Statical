@@ -62,33 +62,53 @@ struct Block {
 }
 
 pub(crate) fn filter(dxf: &[u8], keep: &HashSet<u64>) -> Result<Vec<u8>, String> {
-    filter_entities(dxf, keep, true)
+    filter_entities(dxf, keep, true, None).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn filter_checking_structural(
+    dxf: &[u8],
+    keep: &HashSet<u64>,
+    check: &[u64],
+) -> Result<(Vec<u8>, HashSet<u64>), String> {
+    let check_set: HashSet<u64> = check.iter().copied().collect();
+    filter_entities(dxf, keep, true, Some(&check_set))
 }
 
 pub(crate) fn filter_selection(dxf: &[u8], keep: &HashSet<u64>) -> Result<Vec<u8>, String> {
-    filter_entities(dxf, keep, false)
+    filter_entities(dxf, keep, false, None).map(|(bytes, _)| bytes)
 }
 
 fn pairs(dxf: &[u8]) -> Result<Vec<Pair<'_>>, String> {
-    if dxf.starts_with(b"AutoCAD Binary DXF") || dxf.contains(&0) {
+    if dxf.starts_with(b"AutoCAD Binary DXF") {
         return Err(
             "snapshot: expected ASCII DXF group pairs; binary DXF is unsupported".to_owned(),
         );
     }
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity((dxf.len() / 12).max(64));
     let mut offset = if dxf.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
     while offset < dxf.len() {
         let start = offset;
-        let line = |offset: &mut usize| {
+        let line = |offset: &mut usize| -> Result<&[u8], String> {
             let start = *offset;
-            let end = dxf[start..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(dxf.len(), |length| start + length);
+            let bytes = &dxf[start..];
+            let mut end_rel = bytes.len();
+            for (idx, &byte) in bytes.iter().enumerate() {
+                if byte == 0 {
+                    return Err(
+                        "snapshot: expected ASCII DXF group pairs; binary DXF is unsupported"
+                            .to_owned(),
+                    );
+                }
+                if byte == b'\n' {
+                    end_rel = idx;
+                    break;
+                }
+            }
+            let end = start + end_rel;
             *offset = if end < dxf.len() { end + 1 } else { end };
-            &dxf[start..end]
+            Ok(&dxf[start..end])
         };
-        let code = line(&mut offset);
+        let code = line(&mut offset)?;
         if offset == dxf.len() && code.iter().all(u8::is_ascii_whitespace) {
             break;
         }
@@ -99,7 +119,7 @@ fn pairs(dxf: &[u8]) -> Result<Vec<Pair<'_>>, String> {
         if offset == dxf.len() {
             return Err("snapshot: group code has no value line".to_owned());
         }
-        let value = line(&mut offset).trim_ascii();
+        let value = line(&mut offset)?.trim_ascii();
         pairs.push(Pair {
             code,
             value,
@@ -139,7 +159,12 @@ fn records(pairs: &[Pair<'_>], range: Range<usize>) -> Result<Vec<Entity>, Strin
     Ok(entities)
 }
 
-fn filter_entities(dxf: &[u8], keep: &HashSet<u64>, structural: bool) -> Result<Vec<u8>, String> {
+fn filter_entities(
+    dxf: &[u8],
+    keep: &HashSet<u64>,
+    structural: bool,
+    check_structural: Option<&HashSet<u64>>,
+) -> Result<(Vec<u8>, HashSet<u64>), String> {
     let dxf = dxf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(dxf);
     let pairs = pairs(dxf)?;
     let mut entities = Vec::new();
@@ -265,6 +290,34 @@ fn filter_entities(dxf: &[u8], keep: &HashSet<u64>, structural: bool) -> Result<
             );
         }
     }
+    let mut structural_hits = HashSet::new();
+    if let Some(check) = check_structural {
+        let app_bytes = ecad::structural::APP_NAME.as_bytes();
+        let mut inspect = |entity: &Entity| {
+            let Some(h) = entity
+                .value(&pairs, 5)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|text| u64::from_str_radix(text, 16).ok())
+            else {
+                return;
+            };
+            if check.contains(&h)
+                && pairs[entity.pairs.start..entity.main_end]
+                    .iter()
+                    .any(|pair| pair.code == 1001 && pair.value == app_bytes)
+            {
+                structural_hits.insert(h);
+            }
+        };
+        for entity in &entities {
+            inspect(entity);
+        }
+        for block in &blocks {
+            for entity in &block.entities {
+                inspect(entity);
+            }
+        }
+    }
     let mut removed = Vec::new();
     for entity in &entities {
         if !entity.keep(&pairs, keep, structural) {
@@ -368,7 +421,7 @@ fn filter_entities(dxf: &[u8], keep: &HashSet<u64>, structural: bool) -> Result<
         copied = range.end;
     }
     result.extend_from_slice(&dxf[copied..]);
-    Ok(result)
+    Ok((result, structural_hits))
 }
 
 #[cfg(test)]
