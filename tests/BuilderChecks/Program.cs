@@ -13,7 +13,8 @@ internal static class Program
     private static readonly string[] PublicNames = {
         "SBCOLUMN","SBBEAM","SBWALL","SBSLAB","SBOPENING","SBLEVEL","SBCOLGROUP",
         "SBCONVERTCOL","SBCONVERTBEAM","SBCONVERTSLAB","SBCONVERTOPEN",
-        "SBFOOTING","SBCOMBINE","SBSTRIP","SBSTRAP","SBPROPERTIES","SBDXF","SBETABSOUT"
+        "SBFOOTING","SBCOMBINE","SBSTRIP","SBSTRAP","SBPROPERTIES",
+        "SBLABELS","SBLABELUNITS","SBNUMBER","SBDXF","SBETABSOUT"
     };
 
     private static void Check(bool ok, string check)
@@ -52,6 +53,9 @@ internal static class Program
             "COLUMN", "BEAM", "SLAB", "OPENING",
             "STRFOOTING", "STRFOOTCOMBINE", "STRFOOTSTRIP", "BEAM" };
         Check(PublicNames.Take(15).Select(CommandCatalog.EngineName).SequenceEqual(expected), "engine command map");
+        Check(CommandCatalog.EngineName("SBLABELS") == "STRLABELS"
+            && CommandCatalog.EngineName("SBLABELUNITS") == "STRLABELS"
+            && CommandCatalog.EngineName("SBNUMBER") == "STRNUMBER", "label and renumber command map");
         Check(CommandCatalog.IsConvert("SBCONVERTCOL") && CommandCatalog.IsConvert("SBCONVERTBEAM")
             && CommandCatalog.IsConvert("SBCONVERTSLAB") && CommandCatalog.IsConvert("SBCONVERTOPEN")
             && !CommandCatalog.IsConvert("SBCOLUMN"), "convert command classification");
@@ -60,6 +64,8 @@ internal static class Program
         Check(rejected, "unrelated command is not routed");
         Check(CommandCatalog.DisplayMessage("STRFOOTSTRIP: SF1")=="SBSTRIP: SF1", "strip user-facing name");
         Check(CommandCatalog.DisplayMessage("STRLEVEL: -0.15")=="SBLEVEL: -0.15", "slab-level user-facing name");
+        Check(CommandCatalog.DisplayMessage("STRLABELS: labels on")=="SBLABELS: labels on", "labels user-facing name");
+        Check(CommandCatalog.DisplayMessage("STRNUMBER: 3 types")=="SBNUMBER: 3 types", "renumber user-facing name");
         Check(CommandCatalog.DisplayMessage("ETABSOUT: wrote D:/BEAM.dxf")=="SBETABSOUT: wrote D:/BEAM.dxf", "preserve export paths");
         Check(CommandCatalog.DisplayMessage("DXF Col: 4")=="DXF Col: 4", "preserve layer reports");
     }

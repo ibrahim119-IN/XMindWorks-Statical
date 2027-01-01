@@ -40,14 +40,97 @@ const CLOSE_TOLERANCE: f64 = 1.0e-9;
 /// The cosine of an angle between sides that counts as a right angle.
 const RIGHT_ANGLE_TOLERANCE: f64 = 1.0e-6;
 
-/// The column settings a tab keeps for the session: the size, angle and state
-/// the next COLUMN starts with.
+/// Which point on the column section's rectangle sits on the picked insertion
+/// point while placing columns with `COLUMN`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnBasePoint {
+    #[default]
+    Center,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl ColumnBasePoint {
+    pub const ALL: [Self; 9] = [
+        Self::Center,
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::MiddleLeft,
+        Self::MiddleRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Center",
+            Self::TopLeft => "TL",
+            Self::TopCenter => "TC",
+            Self::TopRight => "TR",
+            Self::MiddleLeft => "ML",
+            Self::MiddleRight => "MR",
+            Self::BottomLeft => "BL",
+            Self::BottomCenter => "BC",
+            Self::BottomRight => "BR",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let token = text
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        match token.as_str() {
+            "C" | "CENTER" | "CENTRE" | "MC" | "MIDDLECENTER" | "MIDDLECENTRE" => {
+                Some(Self::Center)
+            }
+            "TL" | "TOPLEFT" => Some(Self::TopLeft),
+            "TC" | "TOPCENTER" | "TOPCENTRE" => Some(Self::TopCenter),
+            "TR" | "TOPRIGHT" => Some(Self::TopRight),
+            "ML" | "MIDLEFT" | "MIDDLELEFT" => Some(Self::MiddleLeft),
+            "MR" | "MIDRIGHT" | "MIDDLERIGHT" => Some(Self::MiddleRight),
+            "BL" | "BOTTOMLEFT" => Some(Self::BottomLeft),
+            "BC" | "BOTTOMCENTER" | "BOTTOMCENTRE" => Some(Self::BottomCenter),
+            "BR" | "BOTTOMRIGHT" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// Anchor location in normalized section coordinates (`[-0.5, +0.5]` along width and depth).
+    pub(crate) fn normalized_offset(self) -> (f64, f64) {
+        match self {
+            Self::Center => (0.0, 0.0),
+            Self::TopLeft => (-0.5, 0.5),
+            Self::TopCenter => (0.0, 0.5),
+            Self::TopRight => (0.5, 0.5),
+            Self::MiddleLeft => (-0.5, 0.0),
+            Self::MiddleRight => (0.5, 0.0),
+            Self::BottomLeft => (-0.5, -0.5),
+            Self::BottomCenter => (0.0, -0.5),
+            Self::BottomRight => (0.5, -0.5),
+        }
+    }
+}
+
+/// The column settings a tab keeps for the session: the size, angle, base point
+/// and state the next COLUMN starts with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColumnSettings {
     pub width_cm: f64,
     pub depth_cm: f64,
     pub angle_deg: f64,
     pub state: ColumnState,
+    pub base_point: ColumnBasePoint,
 }
 
 impl ColumnSettings {
@@ -56,6 +139,7 @@ impl ColumnSettings {
         depth_cm: 60.0,
         angle_deg: 0.0,
         state: ColumnState::Continuous,
+        base_point: ColumnBasePoint::Center,
     };
 }
 
@@ -1142,6 +1226,7 @@ enum Step {
     Width,
     Depth,
     Angle,
+    BasePoint,
     State,
     Convert,
 }
@@ -1167,6 +1252,7 @@ fn option_step(text: &str) -> Option<Step> {
         "W" | "WIDTH" => Some(Step::Width),
         "D" | "DEPTH" => Some(Step::Depth),
         "A" | "ANGLE" => Some(Step::Angle),
+        "B" | "BASE" | "BASEPOINT" => Some(Step::BasePoint),
         "S" | "STATE" => Some(Step::State),
         "C" | "CONVERT" => Some(Step::Convert),
         _ => None,
@@ -1216,14 +1302,28 @@ impl ColumnCommand {
         }
     }
 
-    /// The column placed with its centre at `centre` (plane-local), with the
-    /// current settings, in the drawing's units as they are now.
-    fn placed(&self, centre: DVec3) -> Result<StructuralCommit, String> {
+    /// The column placed with its active base point at `picked` (plane-local),
+    /// with the current settings, in the drawing's units as they are now.
+    fn placed(&self, picked: DVec3) -> Result<StructuralCommit, String> {
         let settings = self.settings;
         let angle = settings.angle_deg.to_radians();
-        cm_to_drawing_for(self.insunits, settings.width_cm).map_err(|e| e.to_string())?;
-        cm_to_drawing_for(self.insunits, settings.depth_cm).map_err(|e| e.to_string())?;
-        if !centre.is_finite() || !angle.is_finite() {
+        let width =
+            cm_to_drawing_for(self.insunits, settings.width_cm).map_err(|e| e.to_string())?;
+        let depth =
+            cm_to_drawing_for(self.insunits, settings.depth_cm).map_err(|e| e.to_string())?;
+        if !picked.is_finite() || !angle.is_finite() {
+            return Err(StructError::Malformed.to_string());
+        }
+        let (fx, fy) = settings.base_point.normalized_offset();
+        let along = DVec2::new(angle.cos(), angle.sin());
+        let across = DVec2::new(-angle.sin(), angle.cos());
+        let anchor_offset = along * (fx * width) + across * (fy * depth);
+        let centre = DVec3::new(
+            picked.x - anchor_offset.x,
+            picked.y - anchor_offset.y,
+            picked.z,
+        );
+        if !centre.is_finite() {
             return Err(StructError::Malformed.to_string());
         }
         let kind = StructKind::Column {
@@ -1306,11 +1406,12 @@ impl ColumnCommand {
 
     fn centre_prompt(&self) -> String {
         format!(
-            "Column {}x{} {}, angle {}. Specify centre point or [Width/Depth/Angle/State/Convert]:",
+            "Column {}x{} {}, angle {}, base {}. Specify insertion point or [Width/Depth/Angle/BasePoint/State/Convert]:",
             size_text(self.settings.width_cm),
             size_text(self.settings.depth_cm),
             self.settings.state.label(),
             size_text(self.settings.angle_deg),
+            self.settings.base_point.label(),
         )
     }
 
@@ -1381,6 +1482,20 @@ impl ColumnCommand {
             }
             None => CmdResult::ReportError(format!(
                 "Angle must be a number of degrees (got \"{}\").",
+                text.trim()
+            )),
+        }
+    }
+
+    fn base_point_value(&mut self, text: &str) -> CmdResult {
+        match ColumnBasePoint::parse(text) {
+            Some(base_point) => {
+                self.settings.base_point = base_point;
+                self.step = Step::Centre;
+                CmdResult::NeedPoint
+            }
+            None => CmdResult::ReportError(format!(
+                "\"{}\" is not a column base point: Center, TL, TC, TR, ML, MR, BL, BC or BR.",
                 text.trim()
             )),
         }
@@ -1457,6 +1572,7 @@ impl CadCommand for ColumnCommand {
         })?;
         panel.creating = true;
         panel.angle = Some(self.settings.angle_deg);
+        panel.column_base_point = Some(self.settings.base_point);
         Some(panel)
     }
 
@@ -1507,6 +1623,10 @@ impl CadCommand for ColumnCommand {
                 "Column  Specify angle in degrees <{}>:",
                 size_text(self.settings.angle_deg)
             ),
+            Step::BasePoint => format!(
+                "Column  Specify base point [Center/TL/TC/TR/ML/MR/BL/BC/BR] <{}>:",
+                self.settings.base_point.label()
+            ),
             Step::State => format!(
                 "Column  Specify state [Continuous/Stopped/Planted/Rotated] <{}>:",
                 self.settings.state.label()
@@ -1524,9 +1644,14 @@ impl CadCommand for ColumnCommand {
                 CmdOption::new("Width", "WIDTH"),
                 CmdOption::new("Depth", "DEPTH"),
                 CmdOption::new("Angle", "ANGLE"),
+                CmdOption::new("BasePoint", "BASEPOINT"),
                 CmdOption::new("State", "STATE"),
                 CmdOption::new("Convert", "CONVERT"),
             ],
+            Step::BasePoint => ColumnBasePoint::ALL
+                .iter()
+                .map(|bp| CmdOption::new(bp.label(), &bp.label().to_ascii_uppercase()))
+                .collect(),
             Step::State => ColumnState::ALL
                 .iter()
                 .map(|state| CmdOption::new(state.label(), &state.label().to_ascii_uppercase()))
@@ -1579,6 +1704,7 @@ impl CadCommand for ColumnCommand {
             Step::Width => self.size_value(raw, SizeField::Width),
             Step::Depth => self.size_value(raw, SizeField::Depth),
             Step::Angle => self.angle_value(raw),
+            Step::BasePoint => self.base_point_value(raw),
             Step::State => self.state_value(raw),
             Step::Convert => return None,
         };

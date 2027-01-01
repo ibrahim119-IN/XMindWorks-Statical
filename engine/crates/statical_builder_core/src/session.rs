@@ -92,8 +92,14 @@ fn field_label(kind: StructureKind, field: StructureField, text: &'static str) -
 /// Every choice of a choice row, by the row's name on the wire, in ExtremeCAD's order.
 fn choices(row: &str) -> Option<Vec<StructureControl>> {
     use codec::entities::MLineJustification::{Bottom, Top, Zero};
+    use ecad::modules::structure::column::ColumnBasePoint;
     Some(match row {
         "State" => ColumnState::ALL.iter().copied().map(StructureControl::State).collect(),
+        "BasePoint" => ColumnBasePoint::ALL
+            .iter()
+            .copied()
+            .map(StructureControl::BasePoint)
+            .collect(),
         "Kind" => BeamKind::ALL.iter().copied().map(StructureControl::Kind).collect(),
         "Justify" => [Top, Zero, Bottom].into_iter().map(StructureControl::Justify).collect(),
         "Type" => SlabType::ALL.iter().copied().map(StructureControl::Type).collect(),
@@ -112,7 +118,13 @@ fn choice_rows(panel: &StructurePanel) -> Vec<(&'static str, Option<StructureCon
     } else if panel.kind == StructureKind::Slab {
         rows.push(("Type", panel.slab_type.map(StructureControl::Type)));
     }
-    if panel.kind == StructureKind::Beam && panel.creating {
+    if panel.kind == StructureKind::Column && panel.creating {
+        rows.push((
+            "BasePoint",
+            panel.column_base_point.map(StructureControl::BasePoint),
+        ));
+    }
+    if matches!(panel.kind, StructureKind::Beam | StructureKind::Wall) && panel.creating {
         rows.push((
             "Justify",
             panel.beam_justification.map(StructureControl::Justify),
@@ -125,7 +137,7 @@ fn choice_rows(panel: &StructurePanel) -> Vec<(&'static str, Option<StructureCon
 /// which is also the label ExtremeCAD's Options panel shows.
 fn label(control: &StructureControl) -> Option<String> {
     let kind = match control {
-        StructureControl::State(_) => StructureKind::Column,
+        StructureControl::State(_) | StructureControl::BasePoint(_) => StructureKind::Column,
         StructureControl::Kind(_) | StructureControl::Justify(_) => StructureKind::Beam,
         StructureControl::Type(_) => StructureKind::Slab,
         StructureControl::Field(..) => return None,
@@ -158,7 +170,11 @@ fn panel_json(panel: &StructurePanel) -> Value {
             .iter()
             .filter_map(label)
             .collect();
-        controls.push(json!({"field":name,"label":name,"value":value,"choices":choices}));
+        let display_label = match name {
+            "BasePoint" => "Base point",
+            _ => name,
+        };
+        controls.push(json!({"field":name,"label":display_label,"value":value,"choices":choices}));
     }
     json!({"kind":kind,"controls":controls})
 }
@@ -613,8 +629,7 @@ impl Worker {
                     .ok_or_else(|| "Missing command".to_owned())?,
             )
         };
-        // The two mark helpers remain available to the engine for existing drawings.
-        // They have no public registration or button in this AutoCAD bundle.
+        // Public structural commands exposed to the AutoCAD bundle (including SBLABELS / SBNUMBER).
         if let Some(name) = command {
             if !matches!(name, "COLUMN" | "BEAM" | "WALL" | "SLAB" | "OPENING" | "COLGROUP" |
                 "STRLEVEL" | "STRFOOTING" | "STRFOOTCOMBINE" | "STRFOOTSTRIP" | "STRNUMBER" | "STRLABELS") {
@@ -1939,7 +1954,9 @@ pub(crate) mod tests {
                 {"field":"Depth","label":"Depth (cm)","value":"60","choices":null},
                 {"field":"Angle","label":"Angle (°)","value":"0","choices":null},
                 {"field":"State","label":"State","value":"Continuous",
-                    "choices":["Continuous","Stopped","Planted","Rotated"]}
+                    "choices":["Continuous","Stopped","Planted","Rotated"]},
+                {"field":"BasePoint","label":"Base point","value":"Center",
+                    "choices":["Center","TL","TC","TR","ML","MR","BL","BC","BR"]}
             ]})
         );
         // The Style group after them: the column layer colour, then the Continuous state hatch
@@ -1959,7 +1976,7 @@ pub(crate) mod tests {
         assert!(reply["command"]["prompt"]
             .as_str()
             .unwrap()
-            .contains("Column 40x60 Continuous, angle 0."));
+            .contains("Column 40x60 Continuous, angle 0, base Center."));
         assert_control_matches(
             &reply,
             &mut app,
@@ -2273,6 +2290,7 @@ pub(crate) mod tests {
             [
                 (json!("Thickness"), json!("Thickness (cm)")),
                 (json!("State"), json!("State")),
+                (json!("Justify"), json!("Justify")),
             ]
         );
         assert_eq!(reply["panel"]["kind"], "Wall");
@@ -7697,5 +7715,298 @@ pub(crate) mod tests {
                 "rebar":{"sets":[{"handles":[handle],"bars":bars}],"names":[{"handle":"zz","name":"CA"}]}}),
         );
         assert_eq!(failed["status"], "failed", "{failed}");
+    }
+
+    #[test]
+    fn column_base_point_places_corner_at_picked_point_and_exposes_palette_choice() {
+        let _calls = calls();
+        let _restore_bp = Restore("COLUMN", "BasePoint", "Center");
+        let _restore_angle = Restore("COLUMN", "Angle", "0");
+        let folder = Folder::new("column-base-point");
+        let path = empty(&folder, 4); // mm
+        let start = begin(&path, &folder, "COLUMN", &[]);
+        assert_eq!(start["status"], "waiting_input", "{start}");
+        let controls = start["panel"]["controls"].as_array().unwrap();
+        let bp = controls
+            .iter()
+            .find(|c| c["field"] == "BasePoint")
+            .expect("BasePoint choice row present on COLUMN panel");
+        assert_eq!(bp["value"], "Center");
+        assert_eq!(bp["choices"].as_array().unwrap().len(), 9);
+
+        // Set BasePoint = BL (BottomLeft) via palette control and place at (1000, 2000).
+        let set_bp = input(json!({"kind":"control","field":"BasePoint","value":"BL"}));
+        assert_eq!(set_bp["status"], "waiting_input", "{set_bp}");
+        let placed = input(json!({"kind":"point","point":[1000.0, 2000.0, 0.0]}));
+        let dxf_path = placed["commit"]["dxf"].as_str().expect("column committed");
+        let doc = load(Path::new(dxf_path));
+        let col = doc
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::Insert(ins) => Some(ins),
+                _ => None,
+            })
+            .expect("column INSERT");
+        // Default 30x60 cm = 300x600 mm: BL at (1000, 2000) => centre at (1150, 2300).
+        assert!((col.insert_point.x - 1150.0).abs() < 1e-6, "{:?}", col.insert_point);
+        assert!((col.insert_point.y - 2300.0).abs() < 1e-6, "{:?}", col.insert_point);
+
+        // Rotate 90 degrees with BL still active and place at (5000, 2000).
+        let _ = input(json!({"kind":"control","field":"Angle","value":"90"}));
+        let placed90 = input(json!({"kind":"point","point":[5000.0, 2000.0, 0.0]}));
+        let doc90 = load(Path::new(placed90["commit"]["dxf"].as_str().unwrap()));
+        let col90 = doc90
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::Insert(ins) => Some(ins),
+                _ => None,
+            })
+            .expect("rotated column INSERT");
+        // Rotated 90 deg: along=(0,1), across=(-1,0); anchor offset = (-150)*along + (-300)*across = (+300, -150).
+        // Centre = (5000, 2000) - (300, -150) = (4700, 2150).
+        assert!((col90.insert_point.x - 4700.0).abs() < 1e-6, "{:?}", col90.insert_point);
+        assert!((col90.insert_point.y - 2150.0).abs() < 1e-6, "{:?}", col90.insert_point);
+    }
+
+    #[test]
+    fn wall_justification_offsets_face_to_exact_centreline_open_and_closed() {
+        let _calls = calls();
+        let _restore_t = Restore("WALL", "Thickness", "25");
+        let _restore_j = Restore("WALL", "Justify", "Zero");
+        let folder = Folder::new("wall-justify");
+        let path = empty(&folder, 4); // mm
+        let start = begin(&path, &folder, "WALL", &[]);
+        assert_eq!(start["status"], "waiting_input", "{start}");
+        let controls = start["panel"]["controls"].as_array().unwrap();
+        let just = controls
+            .iter()
+            .find(|c| c["field"] == "Justify")
+            .expect("Justify choice row present on WALL panel");
+        assert_eq!(just["value"], "Zero");
+
+        // Thickness = 20 cm (200 mm), Justify = Top (picked line is top/left face => centreline shifted -100 mm in Y).
+        let _ = input(json!({"kind":"control","field":"Thickness","value":"20"}));
+        let _ = input(json!({"kind":"control","field":"Justify","value":"Top"}));
+        let _ = input(json!({"kind":"point","point":[0.0, 0.0, 0.0]}));
+        let _ = input(json!({"kind":"point","point":[4000.0, 0.0, 0.0]}));
+        let committed = input(json!({"kind":"enter"}));
+        let doc = load(Path::new(committed["commit"]["dxf"].as_str().unwrap()));
+        let wall = doc
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::LwPolyline(p) if p.common.layer == "STR WALL 20" => Some(p),
+                _ => None,
+            })
+            .expect("wall centreline");
+        assert_eq!(wall.vertices.len(), 2);
+        assert!((wall.vertices[0].location.y - (-100.0)).abs() < 1e-6, "{:?}", wall.vertices);
+        assert!((wall.vertices[1].location.y - (-100.0)).abs() < 1e-6, "{:?}", wall.vertices);
+
+        // Closed core with Justify = Bottom tracing a CCW outer perimeter (0,5000)->(3000,5000)->(3000,7000)->(0,7000):
+        // CCW has right-normal pointing OUTWARD, so Bottom shifts INWARD by 100 mm to exact inner centreline.
+        let _ = input(json!({"kind":"control","field":"Justify","value":"Bottom"}));
+        for pt in [[0.0, 5000.0], [3000.0, 5000.0], [3000.0, 7000.0], [0.0, 7000.0]] {
+            let _ = input(json!({"kind":"point","point":[pt[0], pt[1], 0.0]}));
+        }
+        let closed_core = input(json!({"kind":"token","text":"C"}));
+        let core_doc = load(Path::new(closed_core["commit"]["dxf"].as_str().unwrap()));
+        let core = core_doc
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::LwPolyline(p) if p.common.layer == "STR WALL 20" && p.is_closed => Some(p),
+                _ => None,
+            })
+            .expect("closed wall core centreline");
+        assert_eq!(core.vertices.len(), 4);
+        assert!((core.vertices[0].location.x - 100.0).abs() < 1e-6, "{:?}", core.vertices);
+        assert!((core.vertices[0].location.y - 5100.0).abs() < 1e-6, "{:?}", core.vertices);
+        assert!((core.vertices[2].location.x - 2900.0).abs() < 1e-6, "{:?}", core.vertices);
+        assert!((core.vertices[2].location.y - 6900.0).abs() < 1e-6, "{:?}", core.vertices);
+    }
+
+    #[test]
+    fn beam_convert_preserves_position_for_top_bottom_mline_and_parallel_face_pair() {
+        let _calls = calls();
+        let folder = Folder::new("beam-convert-zero-shift");
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+
+        // 1) AutoCAD default MLine with Top justification along Y = +150, scale = 300 => faces at Y=+150 and Y=-150 (centre Y=0).
+        let mut top_ml = codec::entities::MLine::new();
+        top_ml.scale_factor = 300.0;
+        top_ml.justification = codec::entities::MLineJustification::Top;
+        top_ml.style_name = "STANDARD".to_owned();
+        top_ml.style_element_count = 2;
+        for (x, y) in [(0.0, 150.0), (5000.0, 150.0)] {
+            let mut v = codec::entities::MLineVertex::new(codec::types::Vector3::new(x, y, 0.0));
+            v.direction = codec::types::Vector3::new(1.0, 0.0, 0.0);
+            v.miter = codec::types::Vector3::new(0.0, 1.0, 0.0);
+            v.segments = vec![
+                codec::entities::MLineSegment { parameters: vec![0.0, 0.0], area_fill_parameters: vec![] },
+                codec::entities::MLineSegment { parameters: vec![-300.0, 0.0], area_fill_parameters: vec![] },
+            ];
+            top_ml.vertices.push(v);
+        }
+        let h_top = doc.add_entity(EntityType::MLine(top_ml)).unwrap();
+
+        // 2) Parallel pair of LINEs 300 mm apart at Y = 2850 and Y = 3150 (centre Y = 3000).
+        let h_l1 = doc
+            .add_entity(EntityType::Line(codec::entities::Line::from_points(
+                codec::types::Vector3::new(0.0, 2850.0, 0.0),
+                codec::types::Vector3::new(5000.0, 2850.0, 0.0),
+            )))
+            .unwrap();
+        let h_l2 = doc
+            .add_entity(EntityType::Line(codec::entities::Line::from_points(
+                codec::types::Vector3::new(0.0, 3150.0, 0.0),
+                codec::types::Vector3::new(5000.0, 3150.0, 0.0),
+            )))
+            .unwrap();
+        let path = save(&doc, &folder, "src.dxf");
+
+        let _ = begin(&path, &folder, "BEAM", &[]);
+        let _ = input(json!({"kind":"token","text":"30x70"}));
+        let _ = input(json!({"kind":"token","text":"Convert"}));
+        let handles: Vec<String> = [h_top, h_l1, h_l2]
+            .into_iter()
+            .map(|h| format!("{:X}", h.value()))
+            .collect();
+        let _ = input(json!({"kind":"selection","handles":handles}));
+        let committed = input(json!({"kind":"enter"}));
+        let commit = &committed["commit"];
+        assert!(!commit.is_null(), "{committed}");
+        let out_doc = load(Path::new(commit["dxf"].as_str().unwrap()));
+        let beams: Vec<&codec::entities::MLine> = out_doc
+            .model_space_entities()
+            .filter_map(|e| match e {
+                EntityType::MLine(m) if m.common.layer == "STR B 30x70" => Some(m),
+                _ => None,
+            })
+            .collect();
+        // Top MLine -> 1 beam at Y = 0; parallel LINE pair -> 1 merged beam at Y = 3000.
+        assert_eq!(beams.len(), 2, "expected 2 beams (1 from Top MLine + 1 from parallel pair), got {}", beams.len());
+        let mut ys: Vec<f64> = beams.iter().map(|b| b.vertices[0].position.y).collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        assert!((ys[0] - 0.0).abs() < 1e-6, "Top MLine shifted! ys={ys:?}");
+        assert!((ys[1] - 3000.0).abs() < 1e-6, "Parallel pair shifted! ys={ys:?}");
+        // Both original lines of the pair were replaced/erased.
+        let removed: Vec<&str> = commit["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(removed.contains(&format!("{:X}", h_l1.value()).as_str()), "{removed:?}");
+        assert!(removed.contains(&format!("{:X}", h_l2.value()).as_str()), "{removed:?}");
+    }
+
+    #[test]
+    fn etabs_export_connects_secondary_beam_node_and_eccentric_column_beam() {
+        let _calls = calls();
+        let folder = Folder::new("etabs-nodes-v120");
+        let path = empty(&folder, 4); // mm
+        let mut doc = load(&path);
+
+        // Place two 30x60 cm (300x600 mm) columns at (0,0) and (6000,0) using COLUMN.
+        let _ = begin(&path, &folder, "COLUMN", &[]);
+        let r1 = input(json!({"kind":"point","point":[0.0, 0.0, 0.0]}));
+        changed_apply(&r1, &mut doc);
+        let r2 = input(json!({"kind":"point","point":[6000.0, 0.0, 0.0]}));
+        changed_apply(&r2, &mut doc);
+        let _ = take(crate::sb_acad_session_end());
+        let with_cols = save(&doc, &folder, "cols.dxf");
+
+        // Place:
+        // 1) Eccentric/flush main beam B1 (20x70) at Y = -200 mm, stopping at column faces X=150..5850.
+        // 2) Secondary beam B2 (20x60) along X = 3000 mm, stopping at B1's inner face Y = -100 mm up to Y = 4000 mm.
+        let _ = begin(&with_cols, &folder, "BEAM", &[]);
+        let _ = input(json!({"kind":"token","text":"20x70"}));
+        let _ = input(json!({"kind":"point","point":[150.0, -200.0, 0.0]}));
+        let _ = input(json!({"kind":"point","point":[5850.0, -200.0, 0.0]}));
+        let rb1 = input(json!({"kind":"enter"}));
+        changed_apply(&rb1, &mut doc);
+
+        let _ = input(json!({"kind":"token","text":"20x60"}));
+        let _ = input(json!({"kind":"point","point":[3000.0, -100.0, 0.0]}));
+        let _ = input(json!({"kind":"point","point":[3000.0, 4000.0, 0.0]}));
+        let rb2 = input(json!({"kind":"enter"}));
+        changed_apply(&rb2, &mut doc);
+        let _ = take(crate::sb_acad_session_end());
+
+        let model_path = save(&doc, &folder, "frame.dxf");
+        let loaded = load(&model_path);
+        let model = ecad::structural::model::Model::read(&loaded).expect("model reads");
+        let exported = ecad::structural::etabs::export(&model).expect("etabs exports");
+
+        let lines: Vec<(String, [f64; 2], [f64; 2])> = exported
+            .document
+            .model_space_entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some((
+                    l.common.layer.clone(),
+                    [l.start.x, l.start.y],
+                    [l.end.x, l.end.y],
+                )),
+                _ => None,
+            })
+            .collect();
+        let b1 = lines.iter().find(|(layer, _, _)| layer == "DXF B 20x70").expect("main beam");
+        let b2 = lines.iter().find(|(layer, _, _)| layer == "DXF B 20x60").expect("secondary beam");
+        // Main beam snapped cleanly to exact column centroids (0.0, 0.0) -> (6.0, 0.0).
+        assert!((b1.1[0] - 0.0).abs() < 1e-9 && (b1.1[1] - 0.0).abs() < 1e-9, "B1 start: {b1:?}");
+        assert!((b1.2[0] - 6.0).abs() < 1e-9 && (b1.2[1] - 0.0).abs() < 1e-9, "B1 end: {b1:?}");
+        // Secondary beam snapped cleanly to exact Node (3.0, 0.0) on B1's axis (zero gap, zero overshoot!).
+        assert!((b2.1[0] - 3.0).abs() < 1e-9 && (b2.1[1] - 0.0).abs() < 1e-9, "B2 start: {b2:?}");
+        assert!((b2.2[0] - 3.0).abs() < 1e-9 && (b2.2[1] - 4.0).abs() < 1e-9, "B2 end: {b2:?}");
+    }
+
+    #[test]
+    fn labels_on_and_units_switch_between_mm_cm_and_m() {
+        let _calls = calls();
+        let folder = Folder::new("labels-units-v120");
+        let path = empty(&folder, 4); // mm
+        let mut doc = load(&path);
+
+        let _ = begin(&path, &folder, "BEAM", &[]);
+        let _ = input(json!({"kind":"token","text":"30x70"}));
+        let _ = input(json!({"kind":"point","point":[0.0, 0.0, 0.0]}));
+        let _ = input(json!({"kind":"point","point":[5000.0, 0.0, 0.0]}));
+        let rb = input(json!({"kind":"enter"}));
+        changed_apply(&rb, &mut doc);
+        let _ = take(crate::sb_acad_session_end());
+        let with_beam = save(&doc, &folder, "beam.dxf");
+
+        // Turn automatic beam labels On (default unit mm -> B1 (300X700)).
+        let _ = begin(&with_beam, &folder, "STRLABELS", &[]);
+        let on = input(json!({"kind":"token","text":"On"}));
+        let on_doc = load(Path::new(on["commit"]["dxf"].as_str().expect("labels added")));
+        let text_mm = on_doc
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .expect("beam label text in mm");
+        assert!(text_mm.contains("300X700"), "expected mm label, got {text_mm}");
+        changed_apply(&on, &mut doc);
+        if let Some(marks) = ecad::structural::marks::read(&on_doc).unwrap() {
+            ecad::structural::marks::write(&mut doc, &marks).unwrap();
+        }
+        let _ = take(crate::sb_acad_session_end());
+        let labelled_path = save(&doc, &folder, "labelled.dxf");
+
+        // Switch units to metres -> B1 (0.30X0.70).
+        let _ = begin(&labelled_path, &folder, "STRLABELS", &[]);
+        let _ = input(json!({"kind":"token","text":"Units"}));
+        let in_m = input(json!({"kind":"token","text":"m"}));
+        let m_doc = load(Path::new(in_m["commit"]["dxf"].as_str().expect("labels rewritten in m")));
+        let text_m = m_doc
+            .model_space_entities()
+            .find_map(|e| match e {
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .expect("beam label text in metres");
+        assert!(text_m.contains("0.30X0.70"), "expected metre label, got {text_m}");
     }
 }

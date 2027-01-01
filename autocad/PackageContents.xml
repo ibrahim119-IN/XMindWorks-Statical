@@ -2,7 +2,7 @@
 <ApplicationPackage SchemaVersion="1.0" AutodeskProduct="AutoCAD" ProductType="Application"
                     Name="XMindWorks Statical"
                     Description="XMindWorks Statical: structural drafting, live connections, full DXF and ETABS DXF for AutoCAD"
-                    AppVersion="1.1.0" Author="XMindWorks"
+                    AppVersion="1.2.0" Author="XMindWorks"
                     ProductCode="{A7211D8D-05C1-4DB5-A200-CA7B23DCBE6A}"
                     UpgradeCode="{3CD01ECD-76DC-418E-991F-64775E72B0B7}">
   <CompanyDetails Name="XMindWorks" Url="https://xmindworks.com" Email="hello@xmindworks.com" />

@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use codec::entities::{Line, LwPolyline, LwVertex};
 use codec::types::Vector3;
 use codec::{CadDocument, EntityType};
-use kernel::geom2d::{segment_crossing, Line as KLine, SegmentCrossing, Tolerance};
+use kernel::geom2d::{contains, segment_crossing, Curve, Line as KLine, SegmentCrossing, Tolerance};
 
 use super::model::{
-    distance, param_on, point_on, resolve_node, tag, Kind, Member, Model, Nodes, PieceIndex,
-    Segment, COINCIDENCE_M,
+    distance, distance_to_piece, param_on, point_on, resolve_node, tag, Kind, Member, Model,
+    Nodes, PieceIndex, Segment, COINCIDENCE_M,
 };
 use super::{ensure_layer, etabs_layer};
 
@@ -30,6 +30,17 @@ const INSUNITS_METRES: i16 = 6;
 /// How far from a piece's end a crossing must lie to split the piece. A meeting
 /// nearer its end than this is a joint or a T, which ETABS joins without a split.
 const SPLIT_MARGIN_M: f64 = 1.0e-4;
+
+/// Analytical snap margin beyond a supporting beam, wall or column face when
+/// connecting secondary beams and eccentric/flush column beams to analytical nodes.
+const ANALYTICAL_SNAP_MARGIN_M: f64 = 0.05;
+
+/// Maximum analytical extension along a secondary beam's own axis so an acute
+/// angle never shoots across a bay.
+const MAX_ANALYTICAL_EXTENSION_M: f64 = 1.25;
+
+/// Sine threshold below which two member axes are treated as parallel (~1.1 deg).
+const PARALLEL_SINE: f64 = 0.02;
 
 /// Entities written on one ETABS layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -158,8 +169,373 @@ fn write_areas(writer: &mut Writer, model: &Model) -> Result<(), String> {
     Ok(())
 }
 
+struct ColumnTarget {
+    edges: Vec<([f64; 2], [f64; 2])>,
+    curves: Vec<Curve>,
+    bounds: (f64, f64, f64, f64),
+    centroid: [f64; 2],
+}
+
+impl ColumnTarget {
+    fn new(points: &[[f64; 2]]) -> Option<Self> {
+        if points.len() < 3 {
+            return None;
+        }
+        let edges: Vec<([f64; 2], [f64; 2])> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(a, b)| (*a, *b))
+            .collect();
+        let curves = edges
+            .iter()
+            .map(|&(start, end)| Curve::Line(KLine { start, end }))
+            .collect();
+        let bounds = points.iter().fold(
+            (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |(x0, x1, y0, y1), p| (x0.min(p[0]), x1.max(p[0]), y0.min(p[1]), y1.max(p[1])),
+        );
+        let centroid = polygon_centroid(points);
+        Some(Self {
+            edges,
+            curves,
+            bounds,
+            centroid,
+        })
+    }
+
+    fn distance(&self, p: [f64; 2]) -> f64 {
+        self.edges
+            .iter()
+            .map(|&(a, b)| distance_to_piece(p, a, b))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn encloses(&self, p: [f64; 2]) -> bool {
+        let tol = COINCIDENCE_M;
+        let (x0, x1, y0, y1) = self.bounds;
+        if p[0] < x0 - tol || p[0] > x1 + tol || p[1] < y0 - tol || p[1] > y1 + tol {
+            return false;
+        }
+        contains(&self.curves, p, Tolerance::new(COINCIDENCE_M))
+    }
+
+    /// Distance `s > 0` where ray `origin + dir * s` first hits any edge of this column.
+    fn ray_hit_distance(&self, origin: [f64; 2], dir: [f64; 2]) -> Option<f64> {
+        let mut best = f64::INFINITY;
+        for &(a, b) in &self.edges {
+            let ex = b[0] - a[0];
+            let ey = b[1] - a[1];
+            let denom = dir[0] * ey - dir[1] * ex;
+            if denom.abs() <= 1.0e-12 {
+                continue;
+            }
+            let rx = a[0] - origin[0];
+            let ry = a[1] - origin[1];
+            let s = (rx * ey - ry * ex) / denom;
+            let u = (rx * dir[1] - ry * dir[0]) / denom;
+            if s > 0.0 && (-1.0e-6..=1.0 + 1.0e-6).contains(&u) && s < best {
+                best = s;
+            }
+        }
+        best.is_finite().then_some(best)
+    }
+}
+
+fn polygon_centroid(points: &[[f64; 2]]) -> [f64; 2] {
+    let mut twice_area = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let n = points.len();
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        twice_area += cross;
+        cx += (a[0] + b[0]) * cross;
+        cy += (a[1] + b[1]) * cross;
+    }
+    if twice_area.abs() > 1.0e-12 {
+        [cx / (3.0 * twice_area), cy / (3.0 * twice_area)]
+    } else {
+        let inv = 1.0 / n as f64;
+        [
+            points.iter().map(|p| p[0]).sum::<f64>() * inv,
+            points.iter().map(|p| p[1]).sum::<f64>() * inv,
+        ]
+    }
+}
+
+fn unit_dir(from: [f64; 2], to: [f64; 2]) -> Option<[f64; 2]> {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let len = dx.hypot(dy);
+    (len.is_finite() && len > 1.0e-9).then_some([dx / len, dy / len])
+}
+
+fn members_segments(members: &[Member]) -> Vec<Segment> {
+    let mut out = Vec::new();
+    for (member, m) in members.iter().enumerate() {
+        for (index, pair) in m.path.windows(2).enumerate() {
+            out.push(Segment {
+                member,
+                index,
+                a: pair[0],
+                b: pair[1],
+            });
+        }
+        let n = m.path.len();
+        if m.closed && n >= 2 {
+            if let (Some(&last), Some(&first)) = (m.path.last(), m.path.first()) {
+                out.push(Segment {
+                    member,
+                    index: n - 1,
+                    a: last,
+                    b: first,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Builds the analytical frame/wall members for ETABS export without mutating
+/// the drafted `Model`:
+/// 1. Beams ending on a column face or sitting eccentrically/flush inside a
+///    column connect cleanly onto the column's centroid node.
+/// 2. Secondary beams whose ends stop on the face (or within the body) of a
+///    supporting beam or shear wall extend cleanly along their own axis to
+///    intersect the supporting member's centreline at an exact shared Node.
+/// 3. Already-joined column-centre and beam-centre models remain bit-identical.
+fn analytical_members(model: &Model) -> Vec<Member> {
+    let columns: Vec<ColumnTarget> = model
+        .areas
+        .iter()
+        .filter(|area| area.kind == Kind::Column && !area.open)
+        .filter_map(|area| ColumnTarget::new(&area.points))
+        .collect();
+
+    let orig_paths: Vec<Vec<[f64; 2]>> = model.members.iter().map(|m| m.path.clone()).collect();
+    let mut members: Vec<Member> = model.members.clone();
+    let mut snapped_to_col: Vec<Vec<bool>> = members
+        .iter()
+        .map(|m| vec![false; m.path.len()])
+        .collect();
+
+    // Pass 1: Snap eccentric/flush/face-ending beam vertices to column centroid nodes.
+    if !columns.is_empty() {
+        for (mi, member) in members.iter_mut().enumerate() {
+            if member.kind != Kind::Beam || member.path.len() < 2 {
+                continue;
+            }
+            let last = member.path.len() - 1;
+            let orig = &orig_paths[mi];
+            for idx in 0..member.path.len() {
+                let p = orig[idx];
+                let is_open_end = !member.closed && (idx == 0 || idx == last);
+                if let Some(col) = columns
+                    .iter()
+                    .find(|c| distance(p, c.centroid) <= COINCIDENCE_M)
+                {
+                    let _ = col;
+                    snapped_to_col[mi][idx] = true;
+                    continue;
+                }
+                let outward = if is_open_end {
+                    let neighbour = if idx == 0 { orig[1] } else { orig[last - 1] };
+                    unit_dir(neighbour, p)
+                } else {
+                    None
+                };
+                let mut best: Option<(f64, [f64; 2])> = None;
+                for col in &columns {
+                    let hit = if col.encloses(p) {
+                        Some(0.0)
+                    } else if is_open_end {
+                        let d = col.distance(p);
+                        if d <= ANALYTICAL_SNAP_MARGIN_M {
+                            Some(d)
+                        } else if d <= member.half_width + ANALYTICAL_SNAP_MARGIN_M {
+                            outward
+                                .and_then(|dir| col.ray_hit_distance(p, dir))
+                                .filter(|&s| s <= member.half_width + ANALYTICAL_SNAP_MARGIN_M)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(score) = hit {
+                        let cand = (score, col.centroid);
+                        if best.is_none_or(|b| {
+                            cand.0 < b.0 - 1.0e-9
+                                || ((cand.0 - b.0).abs() <= 1.0e-9
+                                    && distance(p, cand.1) < distance(p, b.1))
+                        }) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                if let Some((_, centroid)) = best {
+                    member.path[idx] = centroid;
+                    snapped_to_col[mi][idx] = true;
+                }
+            }
+
+            // Preserve straightness of cantilevered flush beams passing over columns.
+            if !member.closed && member.path.len() == 2 {
+                let (s0, s1) = (snapped_to_col[mi][0], snapped_to_col[mi][1]);
+                if !(s0 && s1) {
+                    if let Some(dir) = unit_dir(orig[0], orig[1]) {
+                        let normal = [-dir[1], dir[0]];
+                        let mut perps = Vec::new();
+                        for col in &columns {
+                            let t = param_on(col.centroid, orig[0], orig[1]);
+                            let foot = point_on(orig[0], orig[1], t);
+                            if col.encloses(foot) {
+                                let d = (col.centroid[0] - foot[0]) * normal[0]
+                                    + (col.centroid[1] - foot[1]) * normal[1];
+                                perps.push(d);
+                            }
+                        }
+                        if !perps.is_empty() {
+                            let min_p = perps.iter().copied().fold(f64::INFINITY, f64::min);
+                            let max_p = perps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            if max_p - min_p <= 0.02 {
+                                let avg = perps.iter().sum::<f64>() / perps.len() as f64;
+                                if avg.abs() > COINCIDENCE_M {
+                                    let shift = [normal[0] * avg, normal[1] * avg];
+                                    if !s0 {
+                                        member.path[0] =
+                                            [orig[0][0] + shift[0], orig[0][1] + shift[1]];
+                                    }
+                                    if !s1 {
+                                        member.path[1] =
+                                            [orig[1][0] + shift[0], orig[1][1] + shift[1]];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Extend/snap open beam/wall ends stopping at another beam or wall
+    // face onto the supporting member's centreline at an exact analytical Node.
+    let orig_segments = model.segments();
+    let cur_segments = members_segments(&members);
+    if orig_segments.len() == cur_segments.len() && !cur_segments.is_empty() {
+        let mut updates: Vec<(usize, usize, [f64; 2])> = Vec::new();
+        for (mi, member) in members.iter().enumerate() {
+            if member.closed || member.path.len() < 2 {
+                continue;
+            }
+            let last = member.path.len() - 1;
+            for (end_idx, prev_idx) in [(0usize, 1usize), (last, last - 1)] {
+                if snapped_to_col[mi][end_idx] {
+                    continue;
+                }
+                let orig_end = orig_paths[mi][end_idx];
+                let cur_end = member.path[end_idx];
+                let cur_prev = member.path[prev_idx];
+                // Already resting on another member's centreline: leave untouched.
+                let already_on_axis = cur_segments
+                    .iter()
+                    .any(|seg| seg.member != mi && distance_to_piece(cur_end, seg.a, seg.b) <= COINCIDENCE_M);
+                if already_on_axis {
+                    continue;
+                }
+                let Some(dir) = unit_dir(cur_prev, cur_end) else {
+                    continue;
+                };
+                let mut best: Option<(f64, f64, [f64; 2])> = None;
+                for (orig_seg, cur_seg) in orig_segments.iter().zip(&cur_segments) {
+                    if cur_seg.member == mi {
+                        continue;
+                    }
+                    let target_half = members[cur_seg.member].half_width;
+                    let reach = target_half + ANALYTICAL_SNAP_MARGIN_M;
+                    let orig_dist = distance_to_piece(orig_end, orig_seg.a, orig_seg.b);
+                    let cur_dist = distance_to_piece(cur_end, cur_seg.a, cur_seg.b);
+                    if orig_dist > reach && cur_dist > reach {
+                        continue;
+                    }
+                    let sx = cur_seg.b[0] - cur_seg.a[0];
+                    let sy = cur_seg.b[1] - cur_seg.a[1];
+                    let seg_len = sx.hypot(sy);
+                    if seg_len <= 1.0e-9 {
+                        continue;
+                    }
+                    let sin_angle = (dir[0] * (sy / seg_len) - dir[1] * (sx / seg_len)).abs();
+                    if sin_angle <= PARALLEL_SINE {
+                        continue;
+                    }
+                    let denom = dir[0] * sy - dir[1] * sx;
+                    if denom.abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    let rx = cur_seg.a[0] - cur_end[0];
+                    let ry = cur_seg.a[1] - cur_end[1];
+                    let s = (rx * sy - ry * sx) / denom;
+                    let u = (rx * dir[1] - ry * dir[0]) / denom;
+                    let u_slack = reach / seg_len;
+                    if u < -u_slack || u > 1.0 + u_slack {
+                        continue;
+                    }
+                    let target_shift = distance(orig_seg.a, cur_seg.a)
+                        .max(distance(orig_seg.b, cur_seg.b));
+                    let max_forward = ((reach / sin_angle.max(0.25)) + target_shift)
+                        .min(MAX_ANALYTICAL_EXTENSION_M);
+                    let max_backward = reach + target_shift;
+                    if s < -max_backward || s > max_forward {
+                        continue;
+                    }
+                    let u_clamped = u.clamp(0.0, 1.0);
+                    let hit = point_on(cur_seg.a, cur_seg.b, u_clamped);
+                    let new_len_proj =
+                        (hit[0] - cur_prev[0]) * dir[0] + (hit[1] - cur_prev[1]) * dir[1];
+                    if new_len_proj <= 1.0e-4 {
+                        continue;
+                    }
+                    let score_dist = orig_dist.min(cur_dist);
+                    let score_s = s.abs();
+                    if best.is_none_or(|(bd, bs, _)| {
+                        score_dist < bd - 1.0e-6
+                            || ((score_dist - bd).abs() <= 1.0e-6 && score_s < bs)
+                    }) {
+                        best = Some((score_dist, score_s, hit));
+                    }
+                }
+                if let Some((_, _, hit)) = best {
+                    updates.push((mi, end_idx, hit));
+                }
+            }
+        }
+        for (mi, end_idx, hit) in updates {
+            members[mi].path[end_idx] = hit;
+        }
+    }
+
+    // Pass 3: Canonicalize nodes so every snapped endpoint and vertex within
+    // COINCIDENCE_M shares one bit-exact f64 coordinate pair.
+    let mut nodes = Nodes::default();
+    for member in &mut members {
+        for point in &mut member.path {
+            *point = resolve_node(&mut nodes, *point);
+        }
+    }
+    members
+}
+
 fn write_members(writer: &mut Writer, model: &Model) -> Result<(), String> {
-    let segments = model.segments();
+    let members = analytical_members(model);
+    let segments = members_segments(&members);
     // Every member vertex is a node already; the registry starts from them.
     let mut nodes = Nodes::default();
     let mut known: HashSet<[u64; 2]> = HashSet::new();
@@ -170,10 +546,10 @@ fn write_members(writer: &mut Writer, model: &Model) -> Result<(), String> {
             }
         }
     }
-    let cuts = split_points(&segments, &mut nodes, model)?;
+    let cuts = split_points(&segments, &mut nodes, &members)?;
     let mut written: HashMap<([u64; 2], [u64; 2]), usize> = HashMap::new();
     for (segment, cut) in segments.iter().zip(cuts) {
-        let Some(member) = model.members.get(segment.member) else {
+        let Some(member) = members.get(segment.member) else {
             return Err("internal: a centreline piece names no member".to_owned());
         };
         let layer = etabs_layer(&member.layer);
@@ -181,9 +557,12 @@ fn write_members(writer: &mut Writer, model: &Model) -> Result<(), String> {
         chain.extend(cut);
         chain.push(segment.b);
         for pair in chain.windows(2) {
+            if distance(pair[0], pair[1]) <= COINCIDENCE_M {
+                continue;
+            }
             let key = piece_key(pair[0], pair[1]);
             if let Some(&previous) = written.get(&key) {
-                let Some(first) = model.members.get(previous) else {
+                let Some(first) = members.get(previous) else {
                     return Err("internal: a centreline piece names no member".to_owned());
                 };
                 if first.layer != member.layer {
@@ -228,7 +607,7 @@ fn piece_key(a: [f64; 2], b: [f64; 2]) -> ([u64; 2], [u64; 2]) {
 fn split_points(
     segments: &[Segment],
     nodes: &mut Nodes,
-    model: &Model,
+    members: &[Member],
 ) -> Result<Vec<Vec<[f64; 2]>>, String> {
     let tolerance = Tolerance::new(COINCIDENCE_M);
     let mut cuts: Vec<Vec<(f64, [f64; 2])>> = vec![Vec::new(); segments.len()];
@@ -254,8 +633,8 @@ fn split_points(
                 }
                 SegmentCrossing::Overlap { a: [t0, t1], .. } => {
                     let (Some(member_a), Some(member_b)) = (
-                        model.members.get(first.member),
-                        model.members.get(second.member),
+                        members.get(first.member),
+                        members.get(second.member),
                     ) else {
                         return Err("internal: a centreline piece names no member".to_owned());
                     };

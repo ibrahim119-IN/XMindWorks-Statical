@@ -804,6 +804,9 @@ impl OpenCADStudio {
             CmdResult::CommitStructural(commits) => {
                 let _ = self.commit_structural(commits, &[]);
             }
+            CmdResult::CommitStructuralReplacing(commits, erase) => {
+                let _ = self.commit_structural(commits, &erase);
+            }
             CmdResult::MviewCreate {
                 viewport,
                 preserve_view,

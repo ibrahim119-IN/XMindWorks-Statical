@@ -1,4 +1,4 @@
-# XMindWorks Statical 1.1.0 — Developer & Build Notes
+# XMindWorks Statical 1.2.0 — Developer & Build Notes
 
 ## Scope and boundaries
 
@@ -7,7 +7,7 @@ This source tree is independent of the eXtreme Detailing checkout. The AutoCAD c
 | Component | Role |
 | --- | --- |
 | `StaticalBuilder/ToolCommands.cs` | User commands for elements, direct architectural conversion (`SBCONVERTCOL`/`BEAM`/`SLAB`/`OPEN`), slab level, column grouping and foundations. |
-| `StaticalBuilder/CommandCatalog.cs` | Public `SB*` command names (20 commands) mapped to native engine commands. `SBSTRAP` presets `Strap` on `BEAM`; `SBCONVERT*` presets `Convert` and supports Pick-First selection. |
+| `StaticalBuilder/CommandCatalog.cs` | Public `SB*` command names (23 commands) mapped to native engine commands. `SBSTRAP` presets `Strap` on `BEAM`; `SBCONVERT*` presets `Convert` and supports Pick-First selection; `SBLABELS`/`SBLABELUNITS`/`SBNUMBER` expose automatic beam/element labels, `mm`/`cm`/`m` units, and mark renumbering. |
 | `StaticalBuilder/DrawingBridge.cs` | Temporary snapshots, transactions and handle translation for edits. |
 | `StaticalBuilder/Companion.cs` | Observes loaded assemblies. When the legacy product is present, it leaves passive edit tracking to that product. No call to a legacy command is required. |
 | `StaticalBuilder/DxfCommands.cs` | Full database export uses AutoCAD DxfOut directly. The ETABS exporter uses the existing model reader and geometry rules. |

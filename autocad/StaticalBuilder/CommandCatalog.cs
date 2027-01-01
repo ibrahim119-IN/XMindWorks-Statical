@@ -16,6 +16,9 @@ internal static class CommandCatalog
     internal const string ConvertBeam = "SBCONVERTBEAM";
     internal const string ConvertSlab = "SBCONVERTSLAB";
     internal const string ConvertOpening = "SBCONVERTOPEN";
+    internal const string Labels = "SBLABELS";
+    internal const string LabelUnits = "SBLABELUNITS";
+    internal const string Renumber = "SBNUMBER";
 
     internal static bool IsConvert(string command) =>
         command is ConvertColumn or ConvertBeam or ConvertSlab or ConvertOpening;
@@ -32,6 +35,8 @@ internal static class CommandCatalog
             "STRFOOTCOMBINE" => "SBCOMBINE",
             "STRFOOTSTRIP" => "SBSTRIP",
             "STRLEVEL" => "SBLEVEL",
+            "STRLABELS" => Labels,
+            "STRNUMBER" => Renumber,
             "COLGROUP" => "SBCOLGROUP",
             "STRUCTSET" => Update,
             "ETABSOUT" => EtabsDxf,
@@ -57,6 +62,8 @@ internal static class CommandCatalog
         "SBFOOTING" => "STRFOOTING",
         "SBCOMBINE" => "STRFOOTCOMBINE",
         "SBSTRIP" => "STRFOOTSTRIP",
+        Labels or LabelUnits => "STRLABELS",
+        Renumber => "STRNUMBER",
         _ => throw new ArgumentOutOfRangeException(nameof(command), command, "Unknown drawing command")
     };
 }

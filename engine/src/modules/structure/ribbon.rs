@@ -3,6 +3,7 @@
 //! export. Every button sends the command the command line already runs; the
 //! tab holds no tool logic.
 
+use crate::modules::structure::column::ColumnBasePoint;
 use crate::modules::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
 use crate::structural::{BeamKind, ColumnState, SlabType, StructKind};
 
@@ -169,6 +170,7 @@ pub struct StructurePanel {
     /// beam, or when the beams differ.
     pub upper: Option<f64>,
     pub state: Option<ColumnState>,
+    pub column_base_point: Option<ColumnBasePoint>,
     pub beam_kind: Option<BeamKind>,
     pub beam_justification: Option<codec::entities::MLineJustification>,
     pub slab_type: Option<SlabType>,
@@ -216,6 +218,7 @@ impl StructurePanel {
             band: None,
             upper: None,
             state: None,
+            column_base_point: None,
             beam_kind: None,
             beam_justification: None,
             slab_type: None,
@@ -476,6 +479,7 @@ impl StructurePanel {
 pub enum StructureControl {
     Field(StructureField, String),
     State(ColumnState),
+    BasePoint(ColumnBasePoint),
     Kind(BeamKind),
     Justify(codec::entities::MLineJustification),
     Type(SlabType),
@@ -524,6 +528,9 @@ impl StructureControl {
             Self::State(state) if matches!(kind, StructureKind::Column | StructureKind::Wall) => {
                 ("State", state.label().to_owned())
             }
+            Self::BasePoint(base_point) if kind == StructureKind::Column => {
+                ("BasePoint", base_point.label().to_owned())
+            }
             Self::Field(StructureField::Band, value) if kind == StructureKind::Slab => {
                 ("Band", value.clone())
             }
@@ -535,7 +542,7 @@ impl StructureControl {
             // Nor has the level an option of a tool: a new slab has none.
             Self::Field(StructureField::Level, _) => return None,
             Self::Kind(value) if kind == StructureKind::Beam => ("Kind", value.label().to_owned()),
-            Self::Justify(value) if kind == StructureKind::Beam => (
+            Self::Justify(value) if matches!(kind, StructureKind::Beam | StructureKind::Wall) => (
                 "Justify",
                 match value {
                     codec::entities::MLineJustification::Top => "Top",

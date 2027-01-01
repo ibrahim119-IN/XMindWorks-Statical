@@ -1,6 +1,6 @@
 {
   "name": "XMindWorks Statical",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "group": "STATICALBUILDER",
   "native_abi": 1,
   "ribbon": "autocad/StaticalBuilder.UI/BuilderTools.cs",
@@ -340,6 +340,69 @@
       "preset": [],
       "dxf_units": null,
       "tested_command_in_core_console": false
+    },
+    {
+      "command": "SBLABELS",
+      "old": "STRLABELS",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 173,
+      "handler": "Labels",
+      "flags": [
+        "Modal",
+        "UsePickSet",
+        "NoBlockEditor"
+      ],
+      "panel": "Properties",
+      "button": "Auto Labels",
+      "tip": "Turn automatic text labels above beams On/Off, or select columns and walls to label.",
+      "ribbon_line": 68,
+      "label_ar": "التسمية التلقائية",
+      "engine_command": "STRLABELS",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBLABELUNITS",
+      "old": "STRLABELS",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 188,
+      "handler": "LabelUnits",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Properties",
+      "button": "Label Units (mm/cm/m)",
+      "tip": "Choose whether structural label dimensions display in millimetres (mm), centimetres (cm), or metres (m).",
+      "ribbon_line": 71,
+      "label_ar": "وحدات التسمية",
+      "engine_command": "STRLABELS",
+      "preset": [
+        "Units"
+      ],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
+    },
+    {
+      "command": "SBNUMBER",
+      "old": "STRNUMBER",
+      "file": "autocad/StaticalBuilder/ToolCommands.cs",
+      "line": 200,
+      "handler": "Renumber",
+      "flags": [
+        "Modal",
+        "NoBlockEditor"
+      ],
+      "panel": "Properties",
+      "button": "Renumber Marks",
+      "tip": "Renumber column, beam and wall marks (C1, B1, W1...) ascending or descending and refresh labels.",
+      "ribbon_line": 74,
+      "label_ar": "إعادة الترقيم",
+      "engine_command": "STRNUMBER",
+      "preset": [],
+      "dxf_units": null,
+      "tested_command_in_core_console": true
     },
     {
       "command": "SBDXF",

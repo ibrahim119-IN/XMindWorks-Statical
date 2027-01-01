@@ -908,11 +908,181 @@ pub(crate) fn inside_columns_notice(handle: Handle) -> String {
 /// What Convert does with one selected entity: its centreline, or why it is not one.
 #[derive(Debug, Clone, PartialEq)]
 enum ConvertSource {
+    /// A line or open polyline centreline (may also pair with a parallel face line).
     Centreline(Vec<DVec3>),
+    /// A multiline whose true geometric centreline was computed from its outer element lines.
+    MLineCentreline(Vec<DVec3>),
     Beam(EntityType),
     Skip(&'static str),
     /// A structural record that cannot be read, with the reason it gives.
     Unreadable(String),
+}
+
+/// Computes the true geometric centreline of an AutoCAD/DXF `MLine` by taking
+/// the midpoint between its outermost element lines at every vertex.
+///
+/// AutoCAD defaults `MLINE` to `Top` justification (`0`), where `vertex.position`
+/// lies on the top face rather than the centreline. Using `vertex.position`
+/// directly shifts converted beams sideways by `width / 2` off their columns.
+fn mline_geometric_centreline(doc: &CadDocument, mline: &MLine) -> Vec<DVec3> {
+    let style = crate::entities::mline::resolved_mline_style(mline, doc);
+    let style_offsets: Vec<f64> = match style {
+        Some(style) if !style.elements.is_empty() => {
+            style.elements.iter().map(|element| element.offset).collect()
+        }
+        _ => vec![0.5, -0.5],
+    };
+    let style_lo = style_offsets
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let style_hi = style_offsets
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let justification_shift = match mline.justification {
+        MLineJustification::Top => -style_hi,
+        MLineJustification::Bottom => -style_lo,
+        MLineJustification::Zero => 0.0,
+    };
+    let normal = DVec3::new(mline.normal.x, mline.normal.y, mline.normal.z)
+        .normalize_or(DVec3::Z);
+
+    mline
+        .vertices
+        .iter()
+        .map(|vertex| {
+            let pos = DVec3::new(vertex.position.x, vertex.position.y, vertex.position.z);
+            let miter = DVec3::new(vertex.miter.x, vertex.miter.y, vertex.miter.z);
+            if !miter.is_finite() || miter.length_squared() <= 1.0e-18 {
+                return pos;
+            }
+            let stored_offsets: Vec<f64> = vertex
+                .segments
+                .iter()
+                .filter_map(|segment| segment.parameters.first().copied())
+                .filter(|value| value.is_finite())
+                .collect();
+            let (min_off, max_off) = if stored_offsets.len() >= 2 {
+                let lo = stored_offsets.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = stored_offsets
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                (lo, hi)
+            } else {
+                let direction = DVec3::new(
+                    vertex.direction.x,
+                    vertex.direction.y,
+                    vertex.direction.z,
+                )
+                .normalize_or(DVec3::X);
+                let miter_unit = miter.normalize_or(DVec3::Y);
+                let factor = miter_unit
+                    .dot(normal.cross(direction))
+                    .abs()
+                    .max(1.0e-9);
+                let scale = mline.scale_factor;
+                let lo = (style_lo + justification_shift) * scale / factor;
+                let hi = (style_hi + justification_shift) * scale / factor;
+                (lo.min(hi), lo.max(hi))
+            };
+            let mid_off = 0.5 * (min_off + max_off);
+            let shifted = pos + miter * mid_off;
+            if shifted.is_finite() {
+                shifted
+            } else {
+                pos
+            }
+        })
+        .collect()
+}
+
+/// Pairs two parallel straight 2-point lines/polylines separated by the active
+/// beam width (typical CAD double-line beam drafting) into a single centred
+/// beam run so converting them keeps the beam in place without shifting outside
+/// the supporting columns.
+fn pair_parallel_face_lines(
+    candidates: &[(Handle, DVec3, DVec3)],
+    expected_width: f64,
+) -> (Vec<(Handle, Handle, Vec<DVec3>)>, HashSet<Handle>) {
+    let mut paired = Vec::new();
+    let mut used = HashSet::new();
+    if candidates.len() < 2 || !(expected_width.is_finite() && expected_width > 0.0) {
+        return (paired, used);
+    }
+    let width_tol = (expected_width * 0.05).max(expected_width * 0.02).max(1.0e-3);
+    // Score every valid parallel pair: (width_error, -overlap_ratio, i, j, midline)
+    let mut matches: Vec<(f64, f64, usize, usize, Vec<DVec3>)> = Vec::new();
+    for i in 0..candidates.len() {
+        let (_, a0, a1) = candidates[i];
+        let va = DVec2::new(a1.x - a0.x, a1.y - a0.y);
+        let la = va.length();
+        if la <= 1.0e-6 {
+            continue;
+        }
+        let da = va / la;
+        let na = DVec2::new(-da.y, da.x);
+        for j in (i + 1)..candidates.len() {
+            let (_, mut b0, mut b1) = candidates[j];
+            if (a0.z - b0.z).abs() > 1.0e-3 || (a1.z - b1.z).abs() > 1.0e-3 {
+                continue;
+            }
+            let vb_raw = DVec2::new(b1.x - b0.x, b1.y - b0.y);
+            let lb = vb_raw.length();
+            if lb <= 1.0e-6 {
+                continue;
+            }
+            let mut db = vb_raw / lb;
+            if da.dot(db) < 0.0 {
+                std::mem::swap(&mut b0, &mut b1);
+                db = -db;
+            }
+            // Parallel within ~1.1 degrees.
+            if da.perp_dot(db).abs() > 0.02 {
+                continue;
+            }
+            // Perpendicular distance between the two face lines.
+            let mid_b = DVec2::new(0.5 * (b0.x + b1.x), 0.5 * (b0.y + b1.y));
+            let origin_a = DVec2::new(a0.x, a0.y);
+            let sep = (mid_b - origin_a).dot(na).abs();
+            let err = (sep - expected_width).abs();
+            if err > width_tol {
+                continue;
+            }
+            // Longitudinal overlap along da.
+            let s0 = (DVec2::new(b0.x, b0.y) - origin_a).dot(da);
+            let s1 = (DVec2::new(b1.x, b1.y) - origin_a).dot(da);
+            let (b_min, b_max) = (s0.min(s1), s0.max(s1));
+            let overlap = la.min(b_max) - 0.0_f64.max(b_min);
+            let shorter = la.min(lb);
+            if overlap < 0.5 * shorter {
+                continue;
+            }
+            let end_shift_limit = (expected_width * 2.0).max(0.25 * shorter);
+            if b_min.abs() > end_shift_limit || (b_max - la).abs() > end_shift_limit {
+                continue;
+            }
+            let mid_start = (a0 + b0) * 0.5;
+            let mid_end = (a1 + b1) * 0.5;
+            if mid_start.distance_squared(mid_end) <= 1.0e-12 {
+                continue;
+            }
+            matches.push((err, -(overlap / shorter), i, j, vec![mid_start, mid_end]));
+        }
+    }
+    matches.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+    for (_, _, i, j, midline) in matches {
+        let ha = candidates[i].0;
+        let hb = candidates[j].0;
+        if used.contains(&ha) || used.contains(&hb) {
+            continue;
+        }
+        used.insert(ha);
+        used.insert(hb);
+        paired.push((ha, hb, midline));
+    }
+    (paired, used)
 }
 
 /// The entities Convert can take, by handle, read from the drawing when the
@@ -961,15 +1131,9 @@ fn collect_convert_sources(doc: &CadDocument) -> HashMap<Handle, ConvertSource> 
                 EntityType::MLine(mline) if mline.flags.contains(MLineFlags::CLOSED) => {
                     ConvertSource::Skip("closed multilines are not beam runs")
                 }
-                EntityType::MLine(mline) => ConvertSource::Centreline(
-                    mline
-                        .vertices
-                        .iter()
-                        .map(|vertex| {
-                            DVec3::new(vertex.position.x, vertex.position.y, vertex.position.z)
-                        })
-                        .collect(),
-                ),
+                EntityType::MLine(mline) => {
+                    ConvertSource::MLineCentreline(mline_geometric_centreline(doc, mline))
+                }
                 EntityType::Arc(_) => ConvertSource::Skip("arcs are not straight centrelines"),
                 _ => continue,
             },
@@ -1303,13 +1467,59 @@ impl BeamCommand {
         let selected = std::mem::take(&mut self.selected);
         self.step = Step::Start;
         let mut seen = HashSet::new();
+        let unique: Vec<Handle> = selected
+            .into_iter()
+            .filter(|handle| seen.insert(*handle))
+            .collect();
         let mut commits = Vec::new();
+        let mut extra_erase: Vec<Handle> = Vec::new();
         let mut converted: Vec<Handle> = Vec::new();
         let mut skipped: Vec<(std::borrow::Cow<'static, str>, usize)> = Vec::new();
         let mut ignored = 0usize;
         let mut cut = 0usize;
         let mut notices = Vec::new();
-        for handle in selected.into_iter().filter(|handle| seen.insert(*handle)) {
+
+        // Pair parallel 2-line CAD beam faces separated by the beam's width into
+        // one centred beam so double-line beams convert in place without shifting.
+        let expected_width = cm_to_drawing_for(self.insunits, self.settings.width_cm).unwrap_or(0.0);
+        let straight_candidates: Vec<(Handle, DVec3, DVec3)> = unique
+            .iter()
+            .filter_map(|handle| match self.sources.get(handle) {
+                Some(ConvertSource::Centreline(points)) => {
+                    let clean = without_repeats(points);
+                    (clean.len() == 2).then(|| (*handle, clean[0], clean[1]))
+                }
+                _ => None,
+            })
+            .collect();
+        let (face_pairs, paired_handles) =
+            pair_parallel_face_lines(&straight_candidates, expected_width);
+        let mut pair_map: HashMap<Handle, (Handle, Vec<DVec3>)> = HashMap::new();
+        let mut consumed_second: HashSet<Handle> = HashSet::new();
+        for (ha, hb, midline) in face_pairs {
+            pair_map.insert(ha, (hb, midline));
+            consumed_second.insert(hb);
+        }
+
+        for handle in unique {
+            if consumed_second.contains(&handle) {
+                continue;
+            }
+            if let Some((second, midline)) = pair_map.remove(&handle) {
+                match self.beam_commit(midline, Some(handle), self.settings) {
+                    Ok(commit) => {
+                        commits.push(commit);
+                        converted.push(handle);
+                        extra_erase.push(second);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.notice = Some(error.to_string());
+                        continue;
+                    }
+                }
+            }
+            let _ = &paired_handles;
             let reason: std::borrow::Cow<'static, str> = match self.sources.get(&handle).cloned() {
                 None => {
                     ignored += 1;
@@ -1325,7 +1535,8 @@ impl BeamCommand {
                     });
                     continue;
                 }
-                Some(ConvertSource::Centreline(points)) => {
+                Some(ConvertSource::Centreline(points))
+                | Some(ConvertSource::MLineCentreline(points)) => {
                     let points = without_repeats(&points);
                     if points.len() < 2 {
                         "zero-length lines".into()
@@ -1401,7 +1612,7 @@ impl BeamCommand {
                 .iter()
                 .any(|commit| commit.replaces == Some(*handle))
         });
-        for handle in &converted {
+        for handle in converted.iter().chain(&extra_erase) {
             self.sources.remove(handle);
             self.targets
                 .centrelines
@@ -1441,8 +1652,10 @@ impl BeamCommand {
         }
         let result = if commits.is_empty() {
             CmdResult::NeedPoint
-        } else {
+        } else if extra_erase.is_empty() {
             CmdResult::CommitStructural(commits)
+        } else {
+            CmdResult::CommitStructuralReplacing(commits, extra_erase)
         };
         if note.is_empty() {
             result

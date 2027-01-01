@@ -53,7 +53,7 @@ internal static class Program
         Console.WriteLine("Control: "+ribbon.GetType().FullName+" "+windowLib.GetName().Version);
         Console.WriteLine("Panels: "+string.Join(", ",panels.Select(p=>Read(p,"Title"))));
         Console.WriteLine("Buttons: "+string.Join(", ",buttons.Select(b=>Read(b,"Text"))));
-        if (panels.Length!=4 || ids.Distinct().Count()!=18 || buttons.Length!=18 || errors.Count!=0)throw new InvalidDataException("Wrong ribbon layout");
+        if (panels.Length!=4 || ids.Distinct().Count()!=21 || buttons.Length!=21 || errors.Count!=0)throw new InvalidDataException("Wrong ribbon layout");
         foreach(var button in buttons)
         {
             var tip=Read(button,"ToolTip");

@@ -2082,6 +2082,9 @@ pub enum CmdResult {
     /// Commit structural objects, each with its drawing-only pieces, in one undo
     /// step; keep the command active (`crate::structural::StructuralCommit`).
     CommitStructural(Vec<crate::structural::StructuralCommit>),
+    /// Commit structural objects and erase extra consumed source entities (e.g.
+    /// the second face line of a paired beam Convert) in the same undo step.
+    CommitStructuralReplacing(Vec<crate::structural::StructuralCommit>, Vec<Handle>),
     /// Commit an opencadcodec entity to the document and end the command.
     CommitAndExit(EntityType),
     /// Commit a dimension using the drawing's association mode.

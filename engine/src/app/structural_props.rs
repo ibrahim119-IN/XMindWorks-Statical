@@ -1053,6 +1053,7 @@ impl OpenCADStudio {
             }
             .row(),
             StructureControl::State(state) => StructEdit::State(*state).row(),
+            StructureControl::BasePoint(_) => "BasePoint",
             StructureControl::Kind(kind) => StructEdit::Kind(*kind).row(),
             StructureControl::Type(kind) => StructEdit::Slab(*kind).row(),
             StructureControl::Justify(_) => "Justify",
@@ -1061,6 +1062,9 @@ impl OpenCADStudio {
             .filter(|panel| match control {
                 StructureControl::Field(field, _) => panel.has_field(*field),
                 StructureControl::State(_) => panel.has_state(),
+                StructureControl::BasePoint(_) => {
+                    panel.creating && panel.kind == StructureKind::Column
+                }
                 StructureControl::Kind(_) => {
                     !panel.has_state() && panel.kind == StructureKind::Beam
                 }
@@ -1068,7 +1072,7 @@ impl OpenCADStudio {
                     !panel.has_state() && panel.kind == StructureKind::Slab
                 }
                 StructureControl::Justify(_) => {
-                    panel.creating && panel.kind == StructureKind::Beam
+                    panel.creating && matches!(panel.kind, StructureKind::Beam | StructureKind::Wall)
                 }
             })
             .ok_or_else(|| format!("None of the selected objects has a {row} setting."))
@@ -1138,6 +1142,7 @@ impl OpenCADStudio {
                 }
             },
             StructureControl::State(state) => Ok(StructEdit::State(state)),
+            StructureControl::BasePoint(_) => return,
             StructureControl::Kind(kind) => Ok(StructEdit::Kind(kind)),
             StructureControl::Justify(_) => return,
             StructureControl::Type(kind) => Ok(StructEdit::Slab(kind)),

@@ -189,6 +189,49 @@ public class ToolCommands
     [CommandMethod("STATICALBUILDER", CommandCatalog.ConvertOpening, CommandFlags.Modal | CommandFlags.UsePickSet | CommandFlags.NoBlockEditor)]
     public void ConvertOpenings() => RunConvert(CommandCatalog.ConvertOpening);
 
+    /// <summary>
+    /// Toggles automatic text labels above beams (On/Off), switches label units (mm/cm/m), or labels/unlabels selected
+    /// columns, walls and column groups.
+    /// </summary>
+    [CommandMethod("STATICALBUILDER", CommandCatalog.Labels, CommandFlags.Modal | CommandFlags.UsePickSet | CommandFlags.NoBlockEditor)]
+    public void Labels()
+    {
+        Document? doc = Application.DocumentManager.MdiActiveDocument;
+        if (doc is null)
+        {
+            return;
+        }
+        PromptSelectionResult selection = doc.Editor.SelectImplied();
+        IReadOnlyList<ObjectId> ids = selection.Status == PromptStatus.OK && selection.Value is not null
+            ? selection.Value.GetObjectIds()
+            : Array.Empty<ObjectId>();
+        ToolHost.Run(doc, CommandCatalog.Labels, ids);
+    }
+
+    /// <summary>Directly sets the drawing-wide display unit (mm, cm or m) for structural labels and refreshes them.</summary>
+    [CommandMethod("STATICALBUILDER", CommandCatalog.LabelUnits, CommandFlags.Modal | CommandFlags.NoBlockEditor)]
+    public void LabelUnits()
+    {
+        Document? doc = Application.DocumentManager.MdiActiveDocument;
+        if (doc is null)
+        {
+            return;
+        }
+        PresetAnswers.Set(CommandCatalog.LabelUnits, "Units");
+        ToolHost.Run(doc, CommandCatalog.LabelUnits, Array.Empty<ObjectId>());
+    }
+
+    /// <summary>Renumbers column, beam and wall marks (C1, B1, W1...) ascending or descending and refreshes labels.</summary>
+    [CommandMethod("STATICALBUILDER", CommandCatalog.Renumber, CommandFlags.Modal | CommandFlags.NoBlockEditor)]
+    public void Renumber()
+    {
+        Document? doc = Application.DocumentManager.MdiActiveDocument;
+        if (doc is not null)
+        {
+            ToolHost.Run(doc, CommandCatalog.Renumber, Array.Empty<ObjectId>());
+        }
+    }
+
     private static void RunConvert(string command)
     {
         Document? doc = Application.DocumentManager.MdiActiveDocument;

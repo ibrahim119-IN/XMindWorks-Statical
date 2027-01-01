@@ -302,13 +302,21 @@ fn options<'a>(ribbon: &'a Ribbon, values: &StructurePanel) -> Element<'a, Messa
         ].into(),
         _ => column![].into(),
     };
-    let justification: Element<'a, Message> = if values.kind == StructureKind::Beam && values.creating {
+    let justification: Element<'a, Message> = if matches!(values.kind, StructureKind::Beam | StructureKind::Wall) && values.creating {
         use codec::entities::MLineJustification::{Bottom, Top, Zero};
         column![
             text("Justify").size(10).style(muted_text_style),
             row![choice("Top", StructureControl::Justify(Top), values.beam_justification == Some(Top)),
                  choice("Zero", StructureControl::Justify(Zero), values.beam_justification == Some(Zero))],
             choice("Bottom", StructureControl::Justify(Bottom), values.beam_justification == Some(Bottom)),
+        ].into()
+    } else if values.kind == StructureKind::Column && values.creating {
+        use crate::modules::structure::column::ColumnBasePoint;
+        column![
+            text("Base Point").size(10).style(muted_text_style),
+            pick_list(values.column_base_point, ColumnBasePoint::ALL.to_vec(), |value: &ColumnBasePoint| value.label().to_owned())
+                .on_select(|value| Message::StructurePanelControl(StructureControl::BasePoint(value)))
+                .text_size(11).padding([2, 4]),
         ].into()
     } else {
         column![].into()

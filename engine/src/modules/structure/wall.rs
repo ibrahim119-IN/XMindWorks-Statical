@@ -24,7 +24,7 @@
 //! Properties edit, so they agree.
 
 use codec::entities::hatch::{BoundaryEdge, BoundaryPathFlags, PolylineEdge};
-use codec::entities::{Hatch, LwPolyline, LwVertex};
+use codec::entities::{Hatch, LwPolyline, LwVertex, MLineJustification};
 use codec::types::{Handle, Vector2, Vector3};
 use codec::{CadDocument, EntityType};
 use glam::{DVec2, DVec3};
@@ -57,12 +57,13 @@ const JOIN_TOLERANCE: f64 = 1.0e-9;
 /// The longest mitre a corner may take, as a multiple of the wall's thickness.
 pub(crate) const MAX_MITRE: f64 = 4.0;
 
-/// The thickness and state the next wall is drawn with. Kept per drawing tab for
-/// the session.
+/// The thickness, state and face justification the next wall is drawn with.
+/// Kept per drawing tab for the session.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WallSettings {
     pub thickness_cm: f64,
     pub state: ColumnState,
+    pub justification: MLineJustification,
 }
 
 impl Default for WallSettings {
@@ -70,6 +71,7 @@ impl Default for WallSettings {
         Self {
             thickness_cm: DEFAULT_THICKNESS_CM,
             state: ColumnState::Continuous,
+            justification: MLineJustification::Zero,
         }
     }
 }
@@ -79,6 +81,14 @@ impl WallSettings {
         StructKind::Wall {
             thickness_cm: self.thickness_cm,
             state: self.state,
+        }
+    }
+
+    fn justification_word(self) -> &'static str {
+        match self.justification {
+            MLineJustification::Top => "Top",
+            MLineJustification::Zero => "Zero",
+            MLineJustification::Bottom => "Bottom",
         }
     }
 }
@@ -443,7 +453,79 @@ pub(crate) fn wall_hatch(
     Ok(hatch)
 }
 
-/// The wall for the centreline `points` (world points, drawn on `plane`): the
+/// Offsets a picked face path (`Top` = left face, `Bottom` = right face in the
+/// direction of travel, matching `BEAM`) to an exact mitred wall centreline.
+fn offset_face_to_centreline(
+    local: &mut [DVec3],
+    closed: bool,
+    thickness: f64,
+    justification: MLineJustification,
+) -> Result<(), StructError> {
+    if justification == MLineJustification::Zero {
+        return Ok(());
+    }
+    let count = local.len();
+    let minimum = if closed { 3 } else { 2 };
+    if count < minimum {
+        return Err(StructError::BadCentreline);
+    }
+    let offset = if justification == MLineJustification::Top {
+        thickness / 2.0
+    } else {
+        -thickness / 2.0
+    };
+    let bad_corner = || {
+        if closed {
+            StructError::InvertedCore
+        } else {
+            StructError::UnmitredCorner
+        }
+    };
+    let seg_count = if closed { count } else { count - 1 };
+    let mut normals = Vec::with_capacity(seg_count);
+    for index in 0..seg_count {
+        let delta = local[(index + 1) % count] - local[index];
+        let length = delta.x.hypot(delta.y);
+        if !delta.is_finite() || !(length.is_finite() && length > 0.0) {
+            return Err(StructError::BadCentreline);
+        }
+        normals.push(DVec3::new(delta.y / length, -delta.x / length, 0.0));
+    }
+    let faces = local.to_vec();
+    for (index, point) in local.iter_mut().enumerate() {
+        let shift = if !closed && index == 0 {
+            normals[0] * offset
+        } else if !closed && index == count - 1 {
+            normals[seg_count - 1] * offset
+        } else {
+            let before = normals[(index + seg_count - 1) % seg_count];
+            let after = normals[index];
+            let divisor = 1.0 + before.dot(after);
+            if !(divisor.is_finite() && divisor > 0.0) {
+                return Err(bad_corner());
+            }
+            (before + after) * (offset / divisor)
+        };
+        if !shift.is_finite() || shift.length() > MAX_MITRE * thickness {
+            return Err(bad_corner());
+        }
+        *point += shift;
+        if !point.is_finite() {
+            return Err(bad_corner());
+        }
+    }
+    for index in 0..seg_count {
+        let next = (index + 1) % count;
+        let centre_dir = local[next] - local[index];
+        let face_dir = faces[next] - faces[index];
+        if centre_dir.x * face_dir.x + centre_dir.y * face_dir.y <= 0.0 {
+            return Err(bad_corner());
+        }
+    }
+    Ok(())
+}
+
+/// The wall for the picked `points` (world points, drawn on `plane`): the
 /// centreline object with its record and layer, its outline rings and its state
 /// hatch. Preview and commit both build it here. Every point keeps its position in
 /// the plane of the first point (see the module notes).
@@ -455,7 +537,8 @@ pub(crate) fn wall_commit(
     plane: WorkingPlane,
 ) -> Result<StructuralCommit, StructError> {
     let thickness = cm_to_drawing_for(insunits, checked_wall_thickness(settings.thickness_cm)?)?;
-    let local: Vec<DVec3> = points.iter().map(|point| plane.to_local(*point)).collect();
+    let mut local: Vec<DVec3> = points.iter().map(|point| plane.to_local(*point)).collect();
+    offset_face_to_centreline(&mut local, closed, thickness, settings.justification)?;
     let drawn = LwPolyline {
         vertices: local
             .iter()
@@ -511,6 +594,7 @@ enum Step {
     Start,
     Next,
     Thickness,
+    Justify,
     State,
 }
 
@@ -577,6 +661,14 @@ impl WallCommand {
         points
     }
 
+    fn resume_step(&self) -> Step {
+        if self.points.is_empty() {
+            Step::Start
+        } else {
+            Step::Next
+        }
+    }
+
     /// Commits the run as one wall, closed for a core. A run that cannot be drawn
     /// keeps its points, so the engineer can undo a point and go on. The attach
     /// targets take the committed centreline, read as the drawing reads it.
@@ -617,6 +709,7 @@ impl CadCommand for WallCommand {
     fn structure_panel(&self) -> Option<super::ribbon::StructurePanel> {
         let mut panel = super::ribbon::StructurePanel::of(&self.settings.kind())?;
         panel.creating = true;
+        panel.beam_justification = Some(self.settings.justification);
         Some(panel)
     }
 
@@ -652,14 +745,19 @@ impl CadCommand for WallCommand {
             .unwrap_or_default();
         let body = match self.step {
             Step::Start => format!(
-                "Wall {} {}. Specify start point or [Thickness/State]:",
+                "Wall {} {} ({}). Specify start point or [Thickness/Justify/State]:",
                 size_text(self.settings.thickness_cm),
-                self.settings.state.label()
+                self.settings.state.label(),
+                self.settings.justification_word()
             ),
-            Step::Next => "Specify next point or [Undo/Close]:".to_owned(),
+            Step::Next => "Specify next point or [Justify/Undo/Close]:".to_owned(),
             Step::Thickness => format!(
                 "Enter thickness in cm <{}>:",
                 size_text(self.settings.thickness_cm)
+            ),
+            Step::Justify => format!(
+                "Enter justification [Top/Zero/Bottom] <{}>:",
+                self.settings.justification_word()
             ),
             Step::State => format!(
                 "Enter state [Continuous/Stopped/Planted/Rotated] <{}>:",
@@ -673,9 +771,19 @@ impl CadCommand for WallCommand {
         match self.step {
             Step::Start => vec![
                 CmdOption::new("Thickness", "T"),
+                CmdOption::new("Justify", "J"),
                 CmdOption::new("State", "S"),
             ],
-            Step::Next => vec![CmdOption::new("Undo", "U"), CmdOption::new("Close", "C")],
+            Step::Next => vec![
+                CmdOption::new("Justify", "J"),
+                CmdOption::new("Undo", "U"),
+                CmdOption::new("Close", "C"),
+            ],
+            Step::Justify => vec![
+                CmdOption::new("Top", "T"),
+                CmdOption::new("Zero", "Z"),
+                CmdOption::new("Bottom", "B"),
+            ],
             Step::State => ColumnState::ALL
                 .iter()
                 .map(|state| CmdOption::new(state.label(), &state.label().to_ascii_uppercase()))
@@ -702,6 +810,10 @@ impl CadCommand for WallCommand {
                     self.step = Step::Thickness;
                     CmdResult::NeedPoint
                 }
+                "J" | "JUSTIFY" | "B" | "BASE" | "BASEPOINT" => {
+                    self.step = Step::Justify;
+                    CmdResult::NeedPoint
+                }
                 "S" | "STATE" => {
                     self.step = Step::State;
                     CmdResult::NeedPoint
@@ -722,6 +834,10 @@ impl CadCommand for WallCommand {
                 }
             },
             Step::Next => match upper.as_str() {
+                "J" | "JUSTIFY" | "B" | "BASE" | "BASEPOINT" => {
+                    self.step = Step::Justify;
+                    CmdResult::NeedPoint
+                }
                 "U" | "UNDO" => {
                     self.points.pop();
                     if self.points.is_empty() {
@@ -736,7 +852,7 @@ impl CadCommand for WallCommand {
                 }
                 _ => {
                     self.notice = Some(
-                        "Enter a point, U to undo the last point, C to close the core, or Enter to end the wall."
+                        "Enter a point, J to justify, U to undo the last point, C to close the core, or Enter to end the wall."
                             .into(),
                     );
                     CmdResult::NeedPoint
@@ -747,7 +863,7 @@ impl CadCommand for WallCommand {
                     Some(value) => match checked_wall_thickness(value) {
                         Ok(cm) => {
                             self.settings.thickness_cm = cm;
-                            self.step = Step::Start;
+                            self.step = self.resume_step();
                         }
                         Err(error) => self.notice = Some(error.to_string()),
                     },
@@ -759,11 +875,26 @@ impl CadCommand for WallCommand {
                 }
                 CmdResult::NeedPoint
             }
+            Step::Justify => {
+                let value = match upper.as_str() {
+                    "T" | "TOP" | "L" | "LEFT" => Some(MLineJustification::Top),
+                    "Z" | "ZERO" | "C" | "CENTER" | "CENTRE" => Some(MLineJustification::Zero),
+                    "B" | "BOTTOM" | "R" | "RIGHT" => Some(MLineJustification::Bottom),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    self.settings.justification = value;
+                    self.step = self.resume_step();
+                } else {
+                    self.notice = Some("Enter Top, Zero or Bottom.".into());
+                }
+                CmdResult::NeedPoint
+            }
             Step::State => {
                 match state_from(token) {
                     Some(state) => {
                         self.settings.state = state;
-                        self.step = Step::Start;
+                        self.step = self.resume_step();
                     }
                     None => {
                         self.notice = Some(format!(
@@ -814,8 +945,8 @@ impl CadCommand for WallCommand {
                 self.step = Step::Start;
                 CmdResult::NeedPoint
             }
-            Step::Thickness | Step::State => {
-                self.step = Step::Start;
+            Step::Thickness | Step::Justify | Step::State => {
+                self.step = self.resume_step();
                 CmdResult::NeedPoint
             }
         }
@@ -829,8 +960,8 @@ impl CadCommand for WallCommand {
                 self.step = Step::Start;
                 CmdResult::NeedPoint
             }
-            Step::Thickness | Step::State => {
-                self.step = Step::Start;
+            Step::Thickness | Step::Justify | Step::State => {
+                self.step = self.resume_step();
                 CmdResult::NeedPoint
             }
         }
